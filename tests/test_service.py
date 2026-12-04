@@ -57,7 +57,10 @@ class ServiceTestCase(unittest.TestCase):
                 on_tick(state['tick'])
             state['tick'] += 1
             return state['tick'] > len(ticks)
-        monitor.waitForAbort.side_effect = wait
+        self.waits = []
+        def wake_wait(_monitor, wake, seconds):
+            self.waits.append(seconds)
+            return wait(seconds)
         state['tick'] = 0
         xbmc = MagicMock(Player=lambda: player, Monitor=lambda: monitor, LOGINFO=1, LOGWARNING=2)
         window = MagicMock()
@@ -78,7 +81,8 @@ class ServiceTestCase(unittest.TestCase):
             if break_store:
                 service.STORE = library.Store(str(Path(self.profile) / 'missing' / 'x'))
                 Path(self.profile, 'missing').write_text('blocks the directory')
-            with patch.object(service.time, 'time', side_effect=lambda: next(clock)):
+            with patch.object(service.time, 'time', side_effect=lambda: next(clock)), \
+                    patch.object(service, '_wait', side_effect=wake_wait):
                 service.main()
         self.player = player
         return service, xbmc
@@ -115,7 +119,8 @@ class ServiceHistoryTests(ServiceTestCase):
 
     def test_a_blocked_manifest_directory_keeps_the_service_running(self):
         Path(self.profile, 'cache').write_text('blocks the directory')
-        service, xbmc = self.run_service([(STREAM, 100), (STREAM, 101), ('', None)])
+        with patch.object(tempfile, 'mkdtemp', side_effect=OSError('tmpfs unavailable')):
+            service, xbmc = self.run_service([(STREAM, 100), (STREAM, 101), ('', None)])
         self.assertTrue(any('DASH manifests not served' in str(call.args[0])
                             for call in xbmc.log.call_args_list))
         self.assertEqual(101, self.history()['v1']['position'])
@@ -123,6 +128,31 @@ class ServiceHistoryTests(ServiceTestCase):
     def test_an_unwritable_profile_keeps_the_service_running(self):
         service, xbmc = self.run_service([(STREAM, 100), (STREAM, 200), ('', None)], break_store=True)
         self.assertTrue(any('not saved' in str(call.args[0]) for call in xbmc.log.call_args_list))
+
+    def test_live_stream_writes_history_once_without_periodic_or_stop_rewrites(self):
+        self.properties['SmartTube.Item'] = json.dumps({
+            'type': 'video', 'id': 'live1', 'title': 'Live', 'is_live': True})
+        self.properties['SmartTube.VideoId'] = 'live1'
+        writes = []
+        original_record = library.Store.record_progress
+
+        def spy_record(store_self, *args, **kwargs):
+            writes.append((args, kwargs))
+            return original_record(store_self, *args, **kwargs)
+
+        with patch.object(library.Store, 'record_progress', spy_record):
+            self.run_service(
+                [(STREAM, 10), (STREAM, 11), (STREAM, 12), (STREAM, 13), ('', None)],
+                total=0)
+        self.assertEqual(1, len(writes))
+        self.assertTrue(writes[0][1].get('create'))
+
+    def test_sponsorblock_segments_are_cached_across_replays(self):
+        # First run fetches and caches SEGMENTS in SQLite.
+        self.run_service([(STREAM, 1028), (STREAM, 1029), ('', None)], segments=SEGMENTS)
+        # Second run passes segments=[] as fallback; only a cache hit skips at 1030.
+        self.run_service([(STREAM, 1028), (STREAM, 1029), (STREAM, 1030), ('', None)], segments=[])
+        self.assertEqual([(2, 1121.464)], self.seeks)
 
 
 class ServiceSkipTests(ServiceTestCase):
@@ -159,6 +189,60 @@ class ServiceSkipTests(ServiceTestCase):
         entry = self.history()['v1']
         self.assertEqual((101, 3619), (entry['position'], entry['total']))
 
+
+class ServiceWaitTests(unittest.TestCase):
+    """The idle wait must end when Kodi starts a video, not after five seconds."""
+
+    def load(self):
+        addon = MagicMock()
+        addon.getAddonInfo.side_effect = lambda key: {'path': str(ROOT) + '/'}.get(key, '')
+        modules = {'xbmc': MagicMock(), 'xbmcgui': MagicMock(),
+                   'xbmcvfs': MagicMock(translatePath=lambda path: tempfile.gettempdir()),
+                   'xbmcaddon': SimpleNamespace(Addon=lambda: addon)}
+        with patch.dict(sys.modules, modules):
+            spec = importlib.util.spec_from_file_location('smarttube_service_wait', ROOT / 'resources/lib/service.py')
+            service = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(service)
+        return service
+
+    def run_wait(self, seconds, start_at=None, abort_at=None):
+        """Drive _wait with a monitor whose waitForAbort runs Kodi callbacks and moves a fake clock."""
+        import threading
+
+        service = self.load()
+        started = threading.Event()
+        clock = {'now': 0.0, 'slices': []}
+        monitor = MagicMock()
+        monitor.abortRequested.side_effect = lambda: abort_at is not None and len(clock['slices']) >= abort_at
+
+        def wait_for_abort(timeout):
+            clock['slices'].append(timeout)
+            clock['now'] += timeout
+            if start_at is not None and len(clock['slices']) >= start_at:
+                started.set()  # Kodi runs onAVStarted inside waitForAbort.
+            return abort_at is not None and len(clock['slices']) >= abort_at
+
+        monitor.waitForAbort.side_effect = wait_for_abort
+        with patch.object(service.time, 'monotonic', side_effect=lambda: clock['now']):
+            aborted = service._wait(monitor, started, seconds)
+        return service, aborted, clock['slices']
+
+    def test_a_playback_start_ends_the_idle_wait_after_one_slice(self):
+        service, aborted, slices = self.run_wait(5, start_at=2)
+        self.assertFalse(aborted)
+        self.assertEqual(2, len(slices))
+        self.assertTrue(all(timeout <= service.WAKE_CHECK_INTERVAL for timeout in slices))
+
+    def test_an_abort_ends_the_wait(self):
+        _service, aborted, slices = self.run_wait(5, abort_at=3)
+        self.assertTrue(aborted)
+        self.assertEqual(3, len(slices))
+
+    def test_the_wait_lasts_the_full_interval_without_a_start(self):
+        service, aborted, slices = self.run_wait(1)
+        self.assertFalse(aborted)
+        self.assertAlmostEqual(1.0, sum(slices))
+        self.assertEqual(round(1 / service.WAKE_CHECK_INTERVAL), len(slices))
 
 if __name__ == '__main__':
     unittest.main()

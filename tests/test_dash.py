@@ -231,10 +231,23 @@ class ManifestServerTests(unittest.TestCase):
         self.assertEqual([200] * 8, results)
 
     def test_close_stops_the_server(self):
+        import time
         port = self.server.port
+        start = time.monotonic()
         self.server.close()
+        self.assertLess(time.monotonic() - start, 0.2)
         with self.assertRaises(OSError):
             urllib.request.urlopen('http://127.0.0.1:%d/dash-abc_DEF-123.mpd' % port, timeout=2)
+
+    def test_dash_import_defers_http_server(self):
+        import subprocess
+        code = (
+            "import sys; sys.path.insert(0, %r); import dash; "
+            "assert 'http.server' not in sys.modules"
+            % str(Path(__file__).parents[1] / 'resources' / 'lib')
+        )
+        proc = subprocess.run([sys.executable, '-c', code], check=False)
+        self.assertEqual(0, proc.returncode)
 
 
 if __name__ == '__main__':

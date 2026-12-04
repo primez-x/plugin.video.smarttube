@@ -126,6 +126,64 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(innertube.parse_listing_response({'lockupViewModel':model})[0], [])
         self.assertEqual(innertube.parse_listing_response({'lockupViewModel':{}})[0], [])
 
+    def lockup(self, video_id, badges=(), parts=(), extra=None):
+        model = {
+            'contentId': video_id, 'contentType': 'LOCKUP_CONTENT_TYPE_VIDEO',
+            'metadata': {'lockupMetadataViewModel': {'title': {'content': video_id},
+                'metadata': {'contentMetadataViewModel': {'metadataRows': [
+                    {'metadataParts': [{'text': {'content': text}} for text in parts]}]}}}},
+            'contentImage': {'thumbnailViewModel': {'overlays': [
+                {'thumbnailBottomOverlayViewModel': {'badges': [
+                    {'thumbnailBadgeViewModel': {'text': text, 'badgeStyle': style}}
+                    for text, style in badges]}}]}}}
+        model.update(extra or {})
+        return {'lockupViewModel': model}
+
+    def test_lockup_cards_flag_scheduled_streams_as_upcoming(self):
+        default = 'THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT'
+        cards = [
+            self.lockup('badge000001', badges=[('UPCOMING', default)]),
+            self.lockup('sched000001', parts=['Scheduled for 12/5/26, 8:00 PM', '12 waiting']),
+            self.lockup('premiere001', parts=['Premieres 12/6/26, 9:00 PM']),
+            self.lockup('event000001', extra={'upcomingEventData': {'startTime': '1796000000'}}),
+            self.lockup('overlay0001', extra={'overlays': [{'thumbnailOverlayTimeStatusRenderer': {
+                'style': 'UPCOMING'}}]}),
+            self.lockup('archive0001', badges=[('1:02:03', default)], parts=['Streamed 2 days ago']),
+        ]
+        rows, _ = innertube.parse_listing_response({'contents': cards})
+        flags = {row['id']: (row['is_upcoming'], row['is_live'], row['duration']) for row in rows}
+        for video_id in ('badge000001', 'sched000001', 'premiere001', 'event000001', 'overlay0001'):
+            self.assertEqual((True, False, 0), flags[video_id], video_id)
+        self.assertEqual((False, False, 3723), flags['archive0001'])
+
+    def test_channel_live_reads_past_pages_without_confirmed_recordings(self):
+        default = 'THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT'
+        live = self.lockup('livenow0001', badges=[('LIVE', 'THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE')])
+        pages = {
+            # A scheduled card the parser cannot flag carries no duration: read on.
+            '': ([self.lockup('unknown0001')], 'p2'),
+            # A page with an upcoming stream and a recording: read on.
+            'p2': ([self.lockup('sched000001', parts=['Scheduled for 12/5/26, 8:00 PM']),
+                    self.lockup('archive0001', badges=[('10:00', default)])], 'p3'),
+            'p3': ([live], ''),
+        }
+        calls = []
+
+        def browse(channel_id, params='', continuation='', hl='en', gl='US', opener=None):
+            calls.append(continuation)
+            return innertube.parse_listing_response({'contents': pages[continuation][0]})[0], \
+                pages[continuation][1]
+
+        with patch.object(innertube, 'browse', side_effect=browse):
+            self.assertEqual('livenow0001', innertube.channel_live(CHANNEL)['id'])
+        self.assertEqual(['', 'p2', 'p3'], calls)
+
+        pages[''] = ([self.lockup('archive0001', badges=[('10:00', default)])], 'p2')
+        calls.clear()
+        with patch.object(innertube, 'browse', side_effect=browse):
+            self.assertIsNone(innertube.channel_live(CHANNEL))
+        self.assertEqual([''], calls, 'a page of recordings ends the search')
+
     def test_channel_ids_deduplicate_and_validate(self):
         self.assertEqual([CHANNEL, OTHER], innertube.channel_ids(
             CHANNEL + ', ' + OTHER + '\n' + CHANNEL))
@@ -154,6 +212,13 @@ class LiveTests(unittest.TestCase):
         with patch.object(innertube, 'browse', return_value=([], 'repeat')) as browse:
             self.assertEqual(([], []), innertube.live_now([CHANNEL]))
             self.assertLessEqual(browse.call_count, 3)
+
+    def test_channel_live_stops_early_on_archived_without_upcoming(self):
+        items, _ = innertube.parse_listing_response(response('live'))
+        archived = items[1]
+        with patch.object(innertube, 'browse', return_value=([archived], 'page2')) as browse:
+            self.assertIsNone(innertube.channel_live(CHANNEL))
+        self.assertEqual(1, browse.call_count)
 
 
 if __name__ == '__main__':

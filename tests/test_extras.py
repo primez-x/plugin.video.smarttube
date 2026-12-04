@@ -181,6 +181,114 @@ class DeArrowTests(unittest.TestCase):
         # Inputs are not mutated.
         self.assertEqual('Clickbait', items[0]['title'])
 
+    def test_apply_dearrow_skips_non_video_lists_and_warm_cache_uses_no_threads(self):
+        import tempfile
+        from unittest.mock import patch
+        import library
+
+        extras.reset_dearrow_breaker()
+        self.addCleanup(extras.reset_dearrow_breaker)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = library.Cache(tmp)
+            self.addCleanup(cache.close)
+            channels = [{'type': 'channel', 'id': 'UC1', 'title': 'Chan'}]
+            with patch.object(extras, 'ThreadPoolExecutor', side_effect=AssertionError('no pool')):
+                self.assertEqual(channels, extras.apply_dearrow(channels, cache=cache))
+                cache.set_many({'dearrow:v1': ['Clean', 'thumb.jpg']}, 3600)
+                videos = [{'type': 'video', 'id': 'v1', 'title': 'Orig', 'thumbnail': 'old.jpg'}]
+                result = extras.apply_dearrow(videos, cache=cache)
+            self.assertEqual('Clean', result[0]['title'])
+            self.assertEqual('thumb.jpg', result[0]['thumbnail'])
+
+    def test_apply_dearrow_deadline_negative_cache_and_circuit_breaker(self):
+        import tempfile
+        import time
+        import urllib.error
+        import library
+
+        extras.reset_dearrow_breaker()
+        self.addCleanup(extras.reset_dearrow_breaker)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = library.Cache(tmp)
+            self.addCleanup(cache.close)
+
+            # Page deadline cuts off slow fetches without hanging.
+            def slow(video_id):
+                time.sleep(0.4)
+                return 'Late', None
+
+            start = time.monotonic()
+            extras.apply_dearrow(
+                [{'type': 'video', 'id': 'slow1', 'title': 'Keep'}],
+                fetch=slow, cache=cache, deadline=0.05)
+            self.assertLess(time.monotonic() - start, 0.3)
+
+            # Negative cache + circuit breaker after 3 consecutive 5xx/timeouts.
+            extras.reset_dearrow_breaker()
+            calls = []
+
+            def failing(video_id):
+                calls.append(video_id)
+                raise urllib.error.HTTPError('https://x', 503, 'Down', {}, None)
+
+            items = [{'type': 'video', 'id': 'e%d' % n, 'title': 'T'} for n in range(3)]
+            extras.apply_dearrow(items, fetch=failing, cache=cache, workers=1, error_ttl=600)
+            self.assertEqual(3, len(calls))
+            # Negative-cached keys and open circuit breaker prevent further calls.
+            extras.apply_dearrow(
+                [{'type': 'video', 'id': 'e0', 'title': 'T'},
+                 {'type': 'video', 'id': 'fresh', 'title': 'T'}],
+                fetch=failing, cache=cache, workers=1, error_ttl=600)
+            self.assertEqual(3, len(calls))
+
+    def test_a_late_worker_keeps_an_open_breaker_and_stores_the_real_answer(self):
+        import tempfile
+        import threading
+        import time
+        import library
+
+        extras.reset_dearrow_breaker()
+        self.addCleanup(extras.reset_dearrow_breaker)
+        release, done = threading.Event(), threading.Event()
+
+        def late(video_id):
+            release.wait(5)
+            try:
+                return 'Clean', 'thumb.jpg'
+            finally:
+                done.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = library.Cache(tmp)
+            self.addCleanup(cache.close)
+            item = {'type': 'video', 'id': 'late1', 'title': 'Orig'}
+            self.assertEqual([item], extras.apply_dearrow([item], fetch=late, cache=cache, deadline=0.05))
+            self.assertEqual([None, None], cache.get_many(['dearrow:late1'])['dearrow:late1'])
+            # DeArrow goes down while the late worker still runs.
+            for _ in range(extras._BREAKER_THRESHOLD):
+                extras._breaker_failure()
+            self.assertTrue(extras._breaker_open())
+
+            release.set()
+            self.assertTrue(done.wait(5))
+            deadline = time.monotonic() + 5
+            while (cache.get_many(['dearrow:late1'])['dearrow:late1'] != ['Clean', 'thumb.jpg']
+                   and time.monotonic() < deadline):
+                time.sleep(0.01)
+
+            self.assertTrue(extras._breaker_open(), 'a late success must not close the breaker')
+            self.assertEqual(['Clean', 'thumb.jpg'], cache.get_many(['dearrow:late1'])['dearrow:late1'])
+
+    def test_an_on_time_success_still_resets_the_failure_count(self):
+        extras.reset_dearrow_breaker()
+        self.addCleanup(extras.reset_dearrow_breaker)
+        extras._breaker_failure()
+        extras._breaker_failure()
+        extras.apply_dearrow([{'type': 'video', 'id': 'ok1', 'title': 'T'}],
+                             fetch=lambda video_id: ('Clean', None))
+        extras._breaker_failure()
+        self.assertFalse(extras._breaker_open())
+
 
 class VotesTests(unittest.TestCase):
     def test_parse_votes(self):
@@ -189,6 +297,12 @@ class VotesTests(unittest.TestCase):
             extras.parse_votes(
                 {'likes': 10, 'dislikes': 2, 'rating': 4.5}))
         self.assertIsNone(extras.parse_votes(None))
+
+    def test_votes_lookup_has_a_short_deadline(self):
+        from unittest.mock import patch
+        with patch.object(extras, '_default_get', return_value=b'{"likes": 1, "dislikes": 0}') as get:
+            extras.fetch_votes('abc')
+        self.assertLessEqual(get.call_args.kwargs['timeout'], 2)
 
 
 if __name__ == '__main__':

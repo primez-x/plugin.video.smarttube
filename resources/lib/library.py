@@ -12,11 +12,13 @@
 
 import contextlib
 import csv
-import hashlib
 import io
 import json
 import os
+import random
+import sqlite3
 import tempfile
+import threading
 import time
 from xml.etree import ElementTree
 
@@ -119,9 +121,15 @@ class Store(object):
 
     def update(self, name, changes):
         """Merge changes[id] into the entries with that id; keep the order."""
+        if not changes:
+            return
         with _locked(self.directory):
-            self._save(name, [dict(entry, **changes.get(entry['id'], {}))
-                              for entry in self.load(name)])
+            entries = self.load(name)
+            updated = [dict(entry, **changes[entry['id']])
+                       if entry['id'] in changes else entry
+                       for entry in entries]
+            if updated != entries:
+                self._save(name, updated)
 
     def remove(self, name, entry_id):
         with _locked(self.directory):
@@ -241,40 +249,245 @@ def parse_takeout_csv(text):
     return channels
 
 
+_CACHE_SCHEMA = (
+    'CREATE TABLE IF NOT EXISTS cache ('
+    'key TEXT PRIMARY KEY, '
+    'value TEXT NOT NULL, '
+    'stored_at REAL NOT NULL, '
+    'expires_at REAL NOT NULL)'
+)
+_CACHE_INDEX = 'CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache (expires_at)'
+_BATCH_SIZE = 500
+
+
+def _is_corrupt_db(exc):
+    """Only a damaged file justifies a delete: never a constraint, API or lock error."""
+    if (not isinstance(exc, sqlite3.DatabaseError)
+            or isinstance(exc, (sqlite3.IntegrityError, sqlite3.ProgrammingError,
+                                sqlite3.InterfaceError))):
+        return False
+    message = str(exc).lower()
+    return any(token in message for token in ('malformed', 'not a database', 'corrupt'))
+
+
+def _file_identity(path):
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return stat.st_dev, stat.st_ino
+
+
+def _jittered_ttl(ttl):
+    return ttl * random.uniform(0.95, 1.05) if ttl > 0 else 0
+
+
 class Cache(object):
+    """SQLite WAL response cache shared by plugin runs and the service."""
+
     def __init__(self, directory):
         self.directory = directory
+        self.db_path = os.path.join(directory, 'cache.db')
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._conns = []
+        # Connections to a cache.db that another process replaced or removed.
+        # Closing one deletes "cache.db-wal" by name, the WAL of the new file.
+        self._orphaned = []
+        self._generation = 0
+        self._schema_gen = -1
+
+    def _connect(self):
+        conn = getattr(self._local, 'conn', None)
+        gen = getattr(self._local, 'gen', -1)
+        if conn is not None and gen == self._generation:
+            if _file_identity(self.db_path) == getattr(self._local, 'identity', None):
+                return conn
+            with self._lock:
+                if conn in self._conns:
+                    self._conns.remove(conn)
+                self._orphaned.append(conn)
+            self._local.conn = None
+            conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._local.conn = None
+        os.makedirs(self.directory, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        try:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('PRAGMA synchronous=NORMAL')
+            conn.execute('PRAGMA busy_timeout=5000')
+            conn.execute('PRAGMA temp_store=MEMORY')
+            with self._lock:
+                current_gen = self._generation
+                if self._schema_gen != current_gen:
+                    conn.execute(_CACHE_SCHEMA)
+                    conn.execute(_CACHE_INDEX)
+                    conn.commit()
+                    self._schema_gen = current_gen
+                self._conns.append(conn)
+        except BaseException:
+            conn.close()
+            raise
+        self._local.conn = conn
+        self._local.gen = current_gen
+        self._local.identity = _file_identity(self.db_path)
+        return conn
+
+    def _reset_corrupt(self):
+        with self._lock:
+            self._generation += 1
+            self._schema_gen = -1
+            conns = list(self._conns)
+            self._conns.clear()
+        self._local.conn = None
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        for suffix in ('', '-wal', '-shm'):
+            try:
+                os.unlink(self.db_path + suffix)
+            except OSError:
+                pass
+
+    def __del__(self):
+        self.close()
+
+    def close(self):
+        """Close every SQLite connection held by this Cache instance."""
+        with self._lock:
+            self._generation += 1
+            conns = list(self._conns)
+            self._conns.clear()
+        self._local.conn = None
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def get_many(self, keys, now=None):
+        """Return {key: value} for every unexpired key in one batch lookup."""
+        unique = list(dict.fromkeys(keys or ()))
+        if not unique or not os.path.exists(self.db_path):
+            return {}
+        actual_now = time.time() if now is None else now
+        found = {}
+        try:
+            conn = self._connect()
+            for start in range(0, len(unique), _BATCH_SIZE):
+                chunk = unique[start:start + _BATCH_SIZE]
+                placeholders = ','.join('?' for _ in chunk)
+                rows = conn.execute(
+                    'SELECT key, value FROM cache WHERE key IN (%s) AND expires_at >= ?'
+                    % placeholders,
+                    chunk + [actual_now],
+                ).fetchall()
+                for key, raw in rows:
+                    try:
+                        found[key] = json.loads(raw)
+                    except (ValueError, TypeError):
+                        continue
+        except sqlite3.DatabaseError as exc:
+            if _is_corrupt_db(exc):
+                self._reset_corrupt()
+            return {}
+        except (OSError, sqlite3.Error):
+            return {}
+        return found
+
+    def set_many(self, entries, ttl, now=None):
+        """Store every (key, value) pair in one transaction."""
+        items = list(entries.items()) if isinstance(entries, dict) else list(entries or ())
+        if not items:
+            return
+        stored_at = time.time() if now is None else now
+        rows = [
+            (key, json.dumps(value, ensure_ascii=False), stored_at,
+             stored_at + (_jittered_ttl(ttl) if now is None else ttl))
+            for key, value in items
+        ]
+        for attempt in range(2):
+            try:
+                conn = self._connect()
+                with conn:
+                    conn.executemany(
+                        'INSERT OR REPLACE INTO cache (key, value, stored_at, expires_at) '
+                        'VALUES (?, ?, ?, ?)',
+                        rows,
+                    )
+                return
+            except sqlite3.DatabaseError as exc:
+                if _is_corrupt_db(exc) and attempt == 0:
+                    self._reset_corrupt()
+                    continue
+                return
+            except (OSError, sqlite3.Error):
+                return
+
+    def set(self, key, value, ttl, now=None):
+        """Store one cached value under key."""
+        self.set_many({key: value}, ttl, now=now)
+
+    def get(self, key, ttl, fetch, now=None):
+        """Return a cached value younger than ttl seconds, else fetch and store."""
+        actual_now = time.time() if now is None else now
+        if os.path.exists(self.db_path):
+            try:
+                conn = self._connect()
+                row = conn.execute(
+                    'SELECT value, stored_at, expires_at FROM cache WHERE key = ?',
+                    (key,),
+                ).fetchone()
+                if row is not None:
+                    raw, stored_at, expires_at = row
+                    fresh = (expires_at >= actual_now if now is None
+                             else actual_now - stored_at <= ttl)
+                    if fresh:
+                        return json.loads(raw)
+            except sqlite3.DatabaseError as exc:
+                if _is_corrupt_db(exc):
+                    self._reset_corrupt()
+            except (OSError, sqlite3.Error, ValueError, TypeError):
+                pass
+        value = fetch()
+        self.set(key, value, ttl, now=now)
+        return value
 
     def prune(self, max_age, now=None):
-        """Delete entries older than max_age seconds; the cache only grows otherwise."""
-        limit = (time.time() if now is None else now) - max_age
+        """Delete expired or aged cache rows and old legacy JSON cache files."""
+        actual_now = time.time() if now is None else now
+        limit = actual_now - max_age
+        if os.path.exists(self.db_path):
+            try:
+                conn = self._connect()
+                with conn:
+                    conn.execute(
+                        'DELETE FROM cache WHERE expires_at < ? OR stored_at < ?',
+                        (actual_now, limit),
+                    )
+                conn.execute('PRAGMA wal_checkpoint(PASSIVE)')
+            except sqlite3.DatabaseError as exc:
+                if _is_corrupt_db(exc):
+                    self._reset_corrupt()
+            except (OSError, sqlite3.Error):
+                pass
         try:
             names = os.listdir(self.directory)
         except OSError:
             return
         for name in names:
+            if not name.endswith('.json'):
+                continue
             path = os.path.join(self.directory, name)
             try:
                 if os.path.getmtime(path) < limit:
                     os.remove(path)
             except OSError:
                 continue
-
-    def get(self, key, ttl, fetch, now=None):
-        """Return a cached value younger than ttl seconds, else fetch and store it."""
-        now = time.time() if now is None else now
-        path = os.path.join(self.directory,
-                            hashlib.sha1(key.encode('utf-8')).hexdigest() + '.json')
-        try:
-            with open(path, encoding='utf-8') as handle:
-                cached = json.load(handle)
-            if now - cached['time'] <= ttl:
-                return cached['value']
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-        value = fetch()
-        try:
-            _write_json(path, {'time': now, 'value': value})
-        except OSError:
-            pass  # The cache only saves time; the fetched value is still valid.
-        return value

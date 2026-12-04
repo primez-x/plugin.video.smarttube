@@ -173,10 +173,20 @@ def parse_route(path, query_string=''):
     return Route('home')
 
 
+def base_root(base):
+    """Return 'scheme://netloc' from a Kodi-provided plugin base URL."""
+    parsed = urlsplit(base)
+    return '%s://%s' % (parsed.scheme, parsed.netloc)
+
+
 def build_url(base, path='', **params):
     """Build a plugin:// URL from the Kodi-provided base handle URL."""
-    parsed = urlsplit(base)
-    url = '%s://%s' % (parsed.scheme, parsed.netloc)
+    sep = base.find('://')
+    if sep != -1:
+        rest = base[sep + 3:]
+        url = base if ('/' not in rest and '?' not in rest and '#' not in rest) else base_root(base)
+    else:
+        url = base_root(base)
     if path:
         url += '/' + '/'.join(quote(part, safe='')
                               for part in path.strip('/').split('/')

@@ -8,13 +8,16 @@
     SPDX-License-Identifier: GPL-2.0-only
 """
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 import hashlib
 import math
 import json
+import threading
+import time
 import urllib.error
 import urllib.parse
-import urllib.request
+
+import net
 
 
 SPONSORBLOCK_API = 'https://sponsor.ajay.app/api/skipSegments/{prefix}'
@@ -29,15 +32,61 @@ ALL_CATEGORIES = (
     'hook', 'music_offtopic', 'filler', 'poi_highlight',
 )
 
-_USER_AGENT = 'SmartTube-Kodi/0.1.0'
+_USER_AGENT = 'SmartTube-Kodi/0.5.4'
 BRANDING_TIMEOUT = 2
+RYD_TIMEOUT = 2
+SPONSORBLOCK_TIMEOUT = 5
+DEARROW_WORKERS = 8
+DEARROW_DEADLINE = 1.5
+DEARROW_ERROR_TTL = 10 * 60
+_BREAKER_THRESHOLD = 3
+_BREAKER_COOLDOWN = 60.0
+
+_dearrow_lock = threading.Lock()
+_dearrow_failures = 0
+_dearrow_open_until = 0.0
+
+
+def reset_dearrow_breaker():
+    """Reset DeArrow circuit-breaker counters."""
+    global _dearrow_failures, _dearrow_open_until
+    with _dearrow_lock:
+        _dearrow_failures = 0
+        _dearrow_open_until = 0.0
+
+
+def _breaker_open(now=None):
+    current = time.monotonic() if now is None else now
+    with _dearrow_lock:
+        return current < _dearrow_open_until
+
+
+def _breaker_success():
+    global _dearrow_failures, _dearrow_open_until
+    with _dearrow_lock:
+        _dearrow_failures = 0
+        _dearrow_open_until = 0.0
+
+
+def _breaker_failure(now=None):
+    global _dearrow_failures, _dearrow_open_until
+    current = time.monotonic() if now is None else now
+    with _dearrow_lock:
+        _dearrow_failures += 1
+        if _dearrow_failures >= _BREAKER_THRESHOLD:
+            _dearrow_open_until = current + _BREAKER_COOLDOWN
+            _dearrow_failures = 0
+
+
+def _is_breaker_error(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code == 429 or exc.code >= 500
+    return isinstance(exc, (TimeoutError, urllib.error.URLError, OSError))
 
 
 def _default_get(url, timeout=10):
-    request = urllib.request.Request(
-        url, headers={'User-Agent': _USER_AGENT})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read()
+    return net.request(
+        'GET', url, headers={'User-Agent': _USER_AGENT}, timeout=timeout)
 
 
 def _get_json(url, opener=None):
@@ -85,7 +134,8 @@ def fetch_segments(video_id, categories=ALL_CATEGORIES, opener=None):
     })
     url = SPONSORBLOCK_API.format(prefix=prefix) + '?' + query
     try:
-        data = _get_json(url, opener)
+        data = _get_json(url, opener or (
+            lambda request_url: _default_get(request_url, timeout=SPONSORBLOCK_TIMEOUT)))
     except urllib.error.HTTPError as exc:
         if exc.code == 404:  # No segments known for this hash prefix.
             return []
@@ -182,33 +232,127 @@ def fetch_branding(video_id, opener=None):
     return parse_branding(data, video_id)
 
 
-def apply_dearrow(items, fetch=None):
-    """Return copies of video items with DeArrow title/thumbnail applied.
+def apply_dearrow(items, fetch=None, cache=None, ttl=86400,
+                  error_ttl=DEARROW_ERROR_TTL, deadline=DEARROW_DEADLINE,
+                  workers=DEARROW_WORKERS):
+    """Return copies of video items with DeArrow title and thumbnail applied.
 
-    Failures for a single video leave that item unchanged.
+    Pre-reads cached entries on the caller thread, fetches only misses within
+    a bounded worker pool and page wall-clock deadline, caches errors for a
+    short TTL and backs off during DeArrow outages.
     """
-    fetch = fetch or fetch_branding
-
-    def apply(item):
-        if item.get('type') != 'video':
-            return item
-        try:
-            title, thumbnail = fetch(item['id'])
-        except Exception:  # DeArrow must never break a listing.
-            return item
-        updated = dict(item)
-        if title:
-            updated['title'] = title
-        if thumbnail:
-            updated['thumbnail'] = thumbnail
-        return updated
-
     items = list(items or [])
     if not items:
         return []
-    # One request per video; run them together so long pages stay fast.
-    with ThreadPoolExecutor(max_workers=min(16, len(items))) as pool:
-        return list(pool.map(apply, items))
+    video_ids = list(dict.fromkeys(
+        item['id'] for item in items
+        if item.get('type') == 'video' and item.get('id')))
+    if not video_ids:
+        return items
+
+    branding = {}
+    if cache is not None:
+        cached = cache.get_many(['dearrow:' + vid for vid in video_ids])
+        for vid in video_ids:
+            key = 'dearrow:' + vid
+            if key in cached:
+                val = cached[key]
+                if isinstance(val, (list, tuple)) and len(val) == 2:
+                    branding[vid] = (val[0], val[1])
+                else:
+                    branding[vid] = (None, None)
+
+    misses = [vid for vid in video_ids if vid not in branding]
+    if misses and not _breaker_open():
+        fetcher = fetch or fetch_branding
+        to_cache_ok = {}
+        to_cache_err = {}
+        # A worker that ends after the deadline is late: the batch has answered
+        # without the worker, so the worker leaves the breaker alone.
+        batch_lock = threading.Lock()
+        expired = threading.Event()
+        negatives_written = threading.Event()
+        started = set()
+        finished = {}
+
+        def run(video_id):
+            with batch_lock:
+                if expired.is_set() or _breaker_open():
+                    return
+                started.add(video_id)
+            breaker_error = False
+            try:
+                value = fetcher(video_id)
+                status = 'ok'
+            except Exception as exc:  # DeArrow must never break a listing.
+                value, status = None, 'err'
+                breaker_error = _is_breaker_error(exc)
+            with batch_lock:
+                late = expired.is_set()
+                if not late:
+                    finished[video_id] = (status, value)
+            if late:
+                if status == 'ok' and cache is not None:
+                    # Replace the negative entry of the batch with the real answer.
+                    negatives_written.wait(5)
+                    cache.set_many({'dearrow:' + video_id: [value[0], value[1]]}, ttl)
+            elif status == 'ok':
+                _breaker_success()
+            elif breaker_error:
+                _breaker_failure()
+
+        pool = ThreadPoolExecutor(max_workers=min(workers, len(misses)))
+        try:
+            futures = [pool.submit(run, vid) for vid in misses]
+            wait_futures(futures, timeout=deadline)
+            with batch_lock:
+                expired.set()
+                results = dict(finished)
+                hung = [vid for vid in misses if vid in started and vid not in finished]
+            for fut in futures:
+                fut.cancel()
+        finally:
+            pool.shutdown(wait=False)
+
+        try:
+            succeeded = 0
+            for vid, (status, value) in results.items():
+                if status == 'ok':
+                    succeeded += 1
+                    branding[vid] = value
+                    to_cache_ok['dearrow:' + vid] = [value[0], value[1]]
+                else:
+                    to_cache_err['dearrow:' + vid] = [None, None]
+
+            if hung and succeeded == 0:
+                for vid in hung:
+                    _breaker_failure()
+                    to_cache_err['dearrow:' + vid] = [None, None]
+
+            if cache is not None:
+                if to_cache_ok:
+                    cache.set_many(to_cache_ok, ttl)
+                if to_cache_err:
+                    cache.set_many(to_cache_err, error_ttl)
+        finally:
+            negatives_written.set()
+
+    result = []
+    for item in items:
+        if item.get('type') != 'video':
+            result.append(item)
+            continue
+        title, thumbnail = branding.get(item.get('id'), (None, None))
+        if title or thumbnail:
+            updated = dict(item)
+            if title:
+                updated['title'] = title
+            if thumbnail:
+                updated['thumbnail'] = thumbnail
+            result.append(updated)
+        else:
+            result.append(item)
+    return result
 
 
 def parse_votes(data):
@@ -223,7 +367,8 @@ def parse_votes(data):
 
 def fetch_votes(video_id, opener=None):
     url = RYD_API.format(video_id=urllib.parse.quote(video_id))
-    return parse_votes(_get_json(url, opener))
+    return parse_votes(_get_json(url, opener or (
+        lambda request_url: _default_get(request_url, timeout=RYD_TIMEOUT))))
 
 
 _CATEGORY_GROUPS = {

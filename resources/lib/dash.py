@@ -17,10 +17,12 @@
     SPDX-License-Identifier: GPL-2.0-only
 """
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import re
+import sys
+import tempfile
 import threading
+import time
 from xml.sax.saxutils import escape, quoteattr
 
 HDR_TRANSFERS = ('COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084',
@@ -183,12 +185,49 @@ def manifest_name(video_id):
     return name if MANIFEST_NAME.fullmatch(name) else None
 
 
+def create_manifest_dir(fallback):
+    """Return (directory, is_temp) for ephemeral DASH manifests.
+
+    Uses a private directory under the system temp directory (tmpfs on Linux
+    and CoreELEC) with fallback to the persistent cache directory.
+    """
+    if sys.platform.startswith('linux'):
+        try:
+            return tempfile.mkdtemp(prefix='smarttube-mpd-'), True
+        except OSError:
+            pass
+    os.makedirs(fallback, exist_ok=True)
+    return fallback, False
+
+
+def prune_manifests(directory, max_age=3600, now=None):
+    """Delete stale dash-*.mpd files older than max_age seconds."""
+    limit = (time.time() if now is None else now) - max_age
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        if not MANIFEST_NAME.fullmatch(name):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            if os.path.getmtime(path) < limit:
+                os.remove(path)
+        except OSError:
+            continue
+
+
 class ManifestServer(object):
     """Serve the dash-<video id>.mpd files of one directory on 127.0.0.1."""
 
     address = '127.0.0.1'
 
     def __init__(self, directory, port=0):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import selectors
+        import socket
+
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 name = self.path.lstrip('/')
@@ -212,13 +251,56 @@ class ManifestServer(object):
         self._server = ThreadingHTTPServer((self.address, port), Handler)
         self._server.daemon_threads = True
         self.port = self._server.server_address[1]
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._closed = threading.Event()
+        if os.name == 'posix':
+            self._wake_r, self._wake_w = os.pipe()
+            os.set_blocking(self._wake_r, False)
+            self._wake_is_socket = False
+        else:
+            self._wake_r, self._wake_w = socket.socketpair()
+            self._wake_r.setblocking(False)
+            self._wake_is_socket = True
+        self._selector_cls = selectors.DefaultSelector
+        self._event_read = selectors.EVENT_READ
+        self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
+
+    def _serve(self):
+        selector = self._selector_cls()
+        try:
+            selector.register(self._server.socket, self._event_read, data='http')
+            selector.register(self._wake_r, self._event_read, data='wake')
+            while not self._closed.is_set():
+                events = selector.select()
+                for key, _ in events:
+                    if key.data == 'wake':
+                        return
+                    self._server._handle_request_noblock()
+        finally:
+            selector.close()
 
     def url(self, name):
         return 'http://%s:%d/%s' % (self.address, self.port, name)
 
     def close(self):
-        self._server.shutdown()
+        if self._closed.is_set():
+            return
+        self._closed.set()
+        try:
+            if self._wake_is_socket:
+                self._wake_w.send(b'x')
+            else:
+                os.write(self._wake_w, b'x')
+        except OSError:
+            pass
+        self._thread.join(timeout=5)
         self._server.server_close()
-        self._thread.join()
+        try:
+            if self._wake_is_socket:
+                self._wake_r.close()
+                self._wake_w.close()
+            else:
+                os.close(self._wake_r)
+                os.close(self._wake_w)
+        except OSError:
+            pass

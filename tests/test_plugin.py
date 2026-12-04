@@ -48,6 +48,7 @@ class PluginTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('smarttube_plugin', ROOT / 'resources/lib/plugin.py')
         self.plugin = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.plugin)
+        self.addCleanup(self.plugin.CACHE.close)
 
     def replay(self, name):
         data = (ROOT / 'tests/fixtures' / (name + '.json')).read_bytes()
@@ -66,8 +67,10 @@ class PluginTests(unittest.TestCase):
         with self.replay('trailers'), patch.object(self.plugin, '_resolve_play') as play:
             self.run_route('trailer', 'title=Orbit&year=2026&mode=lookup')
         play.assert_not_called()
-        self.assertEqual(2, self.kodi.addDirectoryItem.call_count)
-        handle, url, item, folder = self.kodi.addDirectoryItem.call_args_list[0].args
+        self.assertEqual(1, self.kodi.addDirectoryItems.call_count)
+        listed = self.listed()
+        self.assertEqual(2, len(listed))
+        handle, url, item, folder = listed[0]
         self.assertEqual((7, 'plugin://plugin.video.smarttube/play/?video_id=official001', False),
                          (handle, url, folder))
         item.setProperty.assert_any_call('Starlight.Source', 'YouTube')
@@ -94,8 +97,9 @@ class PluginTests(unittest.TestCase):
     def test_live_row_rechecks_channel_on_play_and_has_live_properties(self):
         with self.replay('live'):
             self.run_route('live_now')
-        self.assertEqual(1, self.kodi.addDirectoryItem.call_count)
-        handle, url, item, folder = self.kodi.addDirectoryItem.call_args.args
+        listed = self.listed()
+        self.assertEqual(1, len(listed))
+        handle, url, item, folder = listed[0]
         self.assertEqual((7, False), (handle, folder))
         self.assertEqual('plugin://plugin.video.smarttube/play/?channel_id=' + CHANNEL + '&live=1', url)
         item.setProperty.assert_any_call('Starlight.Source', 'YouTube')
@@ -121,7 +125,12 @@ class PluginTests(unittest.TestCase):
         self.kodi.endOfDirectory.assert_not_called()
 
     def listed(self):
-        return [call.args for call in self.kodi.addDirectoryItem.call_args_list]
+        rows = []
+        for call in self.kodi.addDirectoryItems.call_args_list:
+            handle, items = call.args[:2]
+            for url, list_item, folder in items:
+                rows.append((handle, url, list_item, folder))
+        return rows
 
     def test_home_lists_every_section(self):
         self.run_route('')
@@ -244,7 +253,7 @@ class PluginTests(unittest.TestCase):
     def test_live_play_uses_current_response(self):
         with self.replay('live'), patch.object(self.plugin, '_resolve_play') as play:
             self.run_route('play/', 'channel_id=' + CHANNEL + '&live=1')
-        play.assert_called_once_with(7, 'livevideo01')
+        play.assert_called_once_with(7, 'livevideo01', prefer_live=True)
 
     def test_recorded_trailer_request_reaches_resolved_stream(self):
         self._replay_complete_playback('trailer',
@@ -559,6 +568,91 @@ class PluginTests(unittest.TestCase):
         resolved.setProperty.assert_any_call('inputstream.adaptive.manifest_type', 'hls' if live else 'mpd')
         self.assertTrue(requests[-1]['videoId'].startswith('record'))
         self.kodi.endOfDirectory.assert_not_called()
+
+    def test_expensive_routes_use_cache_while_live_play_never_caches(self):
+        rows = [{'type': 'video', 'id': 'v1', 'title': 'One'}]
+        with patch.object(innertube, 'explore', return_value=(rows, '')) as explore:
+            self.run_route('explore/news/')
+            self.run_route('explore/news/', 'page=1')
+        self.assertEqual(1, explore.call_count)
+
+        with patch.object(innertube, 'trending_chart', return_value='VLchart') as chart, \
+                patch.object(innertube, 'trending', return_value=(rows, '')) as trend:
+            self.run_route('trending/')
+            self.run_route('trending/')
+        self.assertEqual(1, chart.call_count)
+        self.assertEqual(1, trend.call_count)
+
+        with patch.object(innertube, 'related', return_value=rows) as rel:
+            self.run_route('related/', 'video_id=abc')
+            self.run_route('related/', 'video_id=abc')
+        self.assertEqual(1, rel.call_count)
+
+        with patch.object(innertube, 'search', return_value=(rows, '')) as search:
+            self.run_route('search/', 'q=cats')
+            self.run_route('search/', 'q=cats')
+        self.assertEqual(1, search.call_count)
+
+        with self.replay('live') as opener, patch.object(self.plugin, '_resolve_play'):
+            self.run_route('play/', 'channel_id=' + CHANNEL + '&live=1')
+            self.run_route('play/', 'channel_id=' + CHANNEL + '&live=1')
+        self.assertEqual(2, opener.call_count)
+
+    def test_channels_backfill_is_capped(self):
+        follows = [{'id': 'UC' + str(n).zfill(22), 'title': '', 'thumbnail': ''}
+                   for n in range(self.plugin.CHANNEL_BACKFILL_LIMIT + 5)]
+        self.plugin.STORE.import_follows(follows)
+        calls = []
+
+        def fetch_meta(cid, hl='en', gl='US'):
+            calls.append(cid)
+            return {'id': cid, 'title': cid, 'thumbnail': 'https://example.test/' + cid}
+
+        with patch.object(innertube, 'channel_metadata', side_effect=fetch_meta):
+            self.run_route('channels/')
+        self.assertEqual(self.plugin.CHANNEL_BACKFILL_LIMIT, len(calls))
+
+    def test_directory_items_use_offscreen_and_ryd_caches_votes(self):
+        self.run_route('')
+        self.assertTrue(all(call.kwargs.get('offscreen') is True
+                            for call in self.gui.ListItem.call_args_list))
+        self.addon.getSettingBool.side_effect = lambda key: key == 'dislikes'
+        playback = player_response()
+        with patch.object(innertube, '_default_opener', return_value=json.dumps(playback).encode()), \
+                patch.object(self.plugin.extras, 'fetch_votes',
+                             return_value={'likes': 10, 'dislikes': 2, 'rating': 4.5}) as votes:
+            self.run_route('play/', 'video_id=abc')
+            self.run_route('play/', 'video_id=abc')
+        self.assertEqual(1, votes.call_count)
+
+    def test_manifest_dir_property_overrides_cache_dir(self):
+        import test_dash
+        custom_dir = self.profile / 'ramfs'
+        custom_dir.mkdir()
+        playback = player_response()
+        playback['streamingData'] = {'adaptiveFormats': test_dash.FOUR_K}
+        self.gui.Window.return_value.getProperty.side_effect = lambda key: {
+            'SmartTube.ManifestPort': '41234',
+            'SmartTube.ManifestDir': str(custom_dir),
+        }.get(key, '')
+        with patch.object(innertube, '_default_opener', return_value=json.dumps(playback).encode()):
+            self.run_route('play/', 'video_id=abc')
+        self.assertTrue((custom_dir / 'dash-abc.mpd').exists())
+        self.assertFalse((self.profile / 'cache' / 'dash-abc.mpd').exists())
+
+    def test_reuselanguageinvoker_reads_fresh_addon_settings_per_call(self):
+        seen_gl = []
+
+        def fake_search(query, continuation='', hl='en', gl='US'):
+            seen_gl.append(gl)
+            return [], ''
+
+        with patch.object(innertube, 'search', side_effect=fake_search):
+            self.settings['region'] = 'US'
+            self.run_route('search/', 'q=a')
+            self.settings['region'] = 'DE'
+            self.run_route('search/', 'q=a')
+        self.assertEqual(['US', 'DE'], seen_gl)
 
 
 if __name__ == '__main__':

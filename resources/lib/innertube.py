@@ -16,8 +16,9 @@ import json
 import re
 import unicodedata
 import urllib.error
-import urllib.request
 from xml.etree import ElementTree
+
+import net
 
 
 BASE_URL = 'https://www.youtube.com'
@@ -124,11 +125,12 @@ CLIENTS = {
 # First playable answer wins; order mirrors plugin.video.youtube defaults
 # for signed-out playback (testsuite clients, then VR).
 PLAYER_CLIENT_ORDER = ('android_testsuite', 'ios_testsuite', 'android_vr')
+LIVE_PLAYER_CLIENT_ORDER = ('ios_testsuite', 'android_testsuite', 'android_vr')
 LISTING_CLIENT = 'web'
 CHANNEL_STREAMS_PARAMS = 'EgdzdHJlYW1z8gYECgJ6AA%3D%3D'
 # Followed channels and per-request channel lists share one limit.
 MAX_CHANNELS = 200
-_WORKERS = 16
+_WORKERS = 8
 
 # YouTube's signed-out category pages. YouTube retired the general
 # Trending page in July 2025; trending() reads YouTube Charts instead.
@@ -148,17 +150,16 @@ class InnertubeError(Exception):
 
 
 def _default_opener(url, data, headers, timeout):
-    request = urllib.request.Request(url, data=data, headers=headers,
-                                     method='POST')
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read()
+    # Signed-out search, browse, next and player calls only read data.
+    return net.request('POST', url, data=data, headers=headers, timeout=timeout,
+                       idempotent=True)
 
 
 def _default_get(url, timeout=10):
-    request = urllib.request.Request(url, headers={
-        'User-Agent': CLIENTS['web']['headers']['User-Agent']})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read()
+    return net.request(
+        'GET', url,
+        headers={'User-Agent': CLIENTS['web']['headers']['User-Agent']},
+        timeout=timeout)
 
 
 def innertube_post(endpoint, client_name, payload=None, hl='en', gl='US',
@@ -269,16 +270,38 @@ def _thumbnail_url(renderer):
     return best
 
 
-def _walk(obj):
-    """Yield every (key, dict) pair in a nested InnerTube response."""
-    if isinstance(obj, dict):
-        for key, value in obj.items():
-            if isinstance(value, dict):
+_LISTING_SKIP_KEYS = frozenset((
+    'responseContext', 'topbar', 'header', 'microformat', 'frameworkUpdates',
+    'metadata', 'trackingParams', 'clickTrackingParams', 'loggingDirectives',
+    'serviceTrackingParams',
+))
+
+
+def _walk(obj, skip=()):
+    """Iteratively yield every (key, dict) pair in a nested InnerTube response."""
+    stack = [obj]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            pending = []
+            for key, value in node.items():
+                if skip and key in skip:
+                    continue
+                if isinstance(value, dict):
+                    pending.append((key, value))
+                elif isinstance(value, list):
+                    pending.append((None, value))
+            for entry in reversed(pending):
+                stack.append(entry)
+        elif isinstance(node, list):
+            for entry in reversed(node):
+                if isinstance(entry, (dict, list)):
+                    stack.append(entry)
+        elif isinstance(node, tuple):
+            key, value = node
+            if key is not None:
                 yield key, value
-            yield from _walk(value)
-    elif isinstance(obj, list):
-        for entry in obj:
-            yield from _walk(entry)
+            stack.append(value)
 
 
 def _video_item(renderer):
@@ -325,6 +348,22 @@ def _video_item(renderer):
     }
 
 
+# Scheduled streams and premieres in English metadata rows ("Scheduled for 5/12/26, 20:00").
+_UPCOMING_TEXT = re.compile(r'^\s*(scheduled for|premieres)\b', re.I)
+
+
+def _lockup_is_upcoming(model, badges, parts):
+    for key, value in _walk(model):
+        if key == 'upcomingEventData' or (
+                key == 'thumbnailOverlayTimeStatusRenderer'
+                and value.get('style') == 'UPCOMING'):
+            return True
+    return (any((badge.get('text') or '').strip().casefold() == 'upcoming'
+                for badge in badges)
+            or any(_UPCOMING_TEXT.match((part.get('text') or {}).get('content', ''))
+                   for part in parts))
+
+
 def _lockup_video_item(model):
     """Normalize current channel cards through the shared video parser."""
     if model.get('contentType') != 'LOCKUP_CONTENT_TYPE_VIDEO':
@@ -340,10 +379,13 @@ def _lockup_video_item(model):
                              'navigationEndpoint': {'browseEndpoint': endpoint}}]}
                    for part in parts for key, endpoint in _walk(part)
                    if key == 'browseEndpoint' and endpoint.get('browseId', '').startswith('UC')), {})
-    duration = next((badge.get('text', '') for badge in badges
-                     if badge.get('badgeStyle') == 'THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT'), '')
+    is_upcoming = _lockup_is_upcoming(model, badges, parts)
+    duration = '' if is_upcoming else next((
+        badge.get('text', '') for badge in badges
+        if badge.get('badgeStyle') == 'THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT'), '')
     return _video_item({
         'videoId': model.get('contentId'),
+        'isUpcoming': is_upcoming,
         'title': {'simpleText': (metadata.get('title') or {}).get('content', '')},
         'thumbnail': {'thumbnails': (thumbnail.get('image') or {}).get('sources', [])},
         'shortBylineText': byline,
@@ -425,21 +467,43 @@ def parse_listing_response(data):
     continuation = ''
     if not isinstance(data, dict):
         return items, continuation
-    for key, value in _walk(data):
-        parser = _RENDERER_PARSERS.get(key)
-        if parser is not None:
-            item = parser(value)
-            if item and item['id'] and item['id'] not in seen:
-                seen.add(item['id'])
-                items.append(item)
-        elif key == 'continuationCommand':
-            token = value.get('token')
-            if token:
-                continuation = token
-        elif key == 'nextContinuationData':
-            token = value.get('continuation')
-            if token:
-                continuation = token
+    skip = _LISTING_SKIP_KEYS
+    parsers = _RENDERER_PARSERS
+    stack = [data]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            children = []
+            for key, value in node.items():
+                if key in skip:
+                    continue
+                if isinstance(value, dict):
+                    parser = parsers.get(key)
+                    if parser is not None:
+                        item = parser(value)
+                        if item and item['id'] and item['id'] not in seen:
+                            seen.add(item['id'])
+                            items.append(item)
+                        continue
+                    if key == 'continuationCommand':
+                        token = value.get('token')
+                        if token:
+                            continuation = token
+                        continue
+                    if key == 'nextContinuationData':
+                        token = value.get('continuation')
+                        if token:
+                            continuation = token
+                        continue
+                    children.append(value)
+                elif isinstance(value, list):
+                    children.append(value)
+            if children:
+                stack.extend(reversed(children))
+        elif isinstance(node, list):
+            stack.extend(
+                entry for entry in reversed(node)
+                if isinstance(entry, (dict, list)))
     return items, continuation
 
 
@@ -540,13 +604,14 @@ def browse(browse_id, params='', continuation='', hl='en', gl='US',
     return parse_listing_response(data)
 
 
-def player_responses(video_id, hl='en', gl='US', opener=None):
+def player_responses(video_id, hl='en', gl='US', opener=None, prefer_live=False):
     """Yield (info, client_name) for each player client that answers, in order.
 
     Raise InnertubeError when no client answers.
     """
     answered = False
-    for client_name in PLAYER_CLIENT_ORDER:
+    order = LIVE_PLAYER_CLIENT_ORDER if prefer_live else PLAYER_CLIENT_ORDER
+    for client_name in order:
         try:
             data = innertube_post(
                 'player', client_name,
@@ -651,6 +716,9 @@ def _parallel(function, keys):
             return False, None
     if not keys:
         return {}, []
+    if len(keys) == 1:
+        ok, value = run(keys[0])
+        return ({keys[0]: value}, []) if ok else ({}, [keys[0]])
     with ThreadPoolExecutor(max_workers=min(_WORKERS, len(keys))) as pool:
         outcomes = list(pool.map(run, keys))
     results = dict((key, value) for key, (ok, value) in zip(keys, outcomes) if ok)
@@ -670,6 +738,17 @@ def channel_live(channel_id, hl='en', gl='US', opener=None):
                          key=lambda item: item['id'])
         if current:
             return dict(current[0], channel_id=channel_id)
+        # Stop early only on a page of recorded streams. A card without a
+        # duration can be a scheduled stream that the parser did not flag.
+        has_archived = any(
+            item['type'] == 'video' and item.get('duration')
+            and not item.get('is_upcoming')
+            for item in page)
+        has_upcoming = any(
+            item['type'] == 'video' and item.get('is_upcoming')
+            for item in page)
+        if has_archived and not has_upcoming:
+            return None
         if not token or token in seen:
             return None
         seen.add(token)
@@ -744,7 +823,7 @@ def subscriptions(channels, fetch=channel_feed):
 
 def parse_trending_chart(data):
     """Return the browse ID of the regional 'Trending' chart in YouTube Charts."""
-    for key, renderer in _walk(data):
+    for key, renderer in _walk(data, skip=_LISTING_SKIP_KEYS):
         if (key == 'musicTwoRowItemRenderer'
                 and parse_text(renderer.get('title') or {}).startswith('Trending')):
             browse_id = ((renderer.get('navigationEndpoint') or {})

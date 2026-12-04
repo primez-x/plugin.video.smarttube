@@ -110,6 +110,25 @@ class ListingParserTests(unittest.TestCase):
         self.assertEqual(([], ''), innertube.parse_listing_response({}))
         self.assertEqual(([], ''), innertube.parse_listing_response(None))
 
+    def test_skips_non_listing_subtrees_and_nested_renderers(self):
+        payload = {
+            'responseContext': {'videoRenderer': {'videoId': 'skip1'}},
+            'topbar': {'videoRenderer': {'videoId': 'skip2'}},
+            'header': {'videoRenderer': {'videoId': 'skip3'}},
+            'microformat': {'videoRenderer': {'videoId': 'skip4'}},
+            'frameworkUpdates': {'videoRenderer': {'videoId': 'skip5'}},
+            'metadata': {'videoRenderer': {'videoId': 'skip6'}},
+            'contents': [{
+                'videoRenderer': {
+                    'videoId': 'real1',
+                    'title': {'simpleText': 'Real'},
+                    'nested': {'videoRenderer': {'videoId': 'pruned1'}},
+                }
+            }],
+        }
+        items, _ = innertube.parse_listing_response(payload)
+        self.assertEqual(['real1'], [item['id'] for item in items])
+
 
 class PlayerParserTests(unittest.TestCase):
     def test_playable_with_dash_and_captions(self):
@@ -273,6 +292,18 @@ class PlayerResponsesTests(unittest.TestCase):
         self.assertEqual('2AMB', body['params'])
         self.assertEqual('vid1', body['videoId'])
         self.assertNotIn('Authorization', headers)
+
+    def test_prefer_live_tries_ios_testsuite_first(self):
+        transport = FakeTransport([player_response()])
+        _, client = next(innertube.player_responses('vid1', opener=transport, prefer_live=True))
+        self.assertEqual('ios_testsuite', client)
+        self.assertEqual('IOS', transport.requests[0][1]['context']['client']['clientName'])
+
+    def test_single_item_parallel_runs_inline(self):
+        from unittest.mock import patch
+        with patch.object(innertube, 'ThreadPoolExecutor', side_effect=AssertionError('no pool')):
+            results, failures = innertube._parallel(lambda key: key.upper(), ['one'])
+        self.assertEqual(({'one': 'ONE'}, []), (results, failures))
 
 
 if __name__ == '__main__':

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.video.smarttube" name="SmartTube" version="0.5.3" provider-name="primez-x">
+<addon id="plugin.video.smarttube" name="SmartTube" version="0.5.4" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -12,12 +12,19 @@
         <summary lang="en_GB">SmartTube for Kodi</summary>
         <description lang="en_GB">YouTube for Kodi without the bloat: search, browse and play with no API key and no sign-in, on Windows, Linux, CoreELEC, Android and every other Kodi platform. Subscriptions, Continue watching, history, Watch later and saved playlists are kept on this device; import your subscriptions from Google Takeout. Trending, Live now, Recommended and the Music, Gaming, News and Sports pages work as folders, widgets and skin hubs. SponsorBlock skips sponsored segments during playback and DeArrow replaces clickbait titles and thumbnails. Unofficial add-on; Google account sync is not available.</description>
         <platform>all</platform>
+        <reuselanguageinvoker>true</reuselanguageinvoker>
         <license>GPL-2.0-only</license>
         <source>https://github.com/primez-x/plugin.video.smarttube</source>
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.5.3
+        <news>v0.5.4
+- Faster browsing, listings and playback startup: HTTP requests reuse keep-alive connections with gzip compression, and SmartTube reuses the Kodi Python invoker between clicks.
+- Faster DeArrow and section pages: cache storage moves to SQLite WAL with batch reads, bounded DeArrow deadlines and outage backoff, plus caching for Trending, Explore, Related, Subscriptions, Search, Channels and Playlists.
+- Faster live channel playback: Live now stops early on a page of recorded streams and keeps reading past scheduled streams, live channel playback tries the HLS client first, and DASH manifests live in RAM/tmpfs on Linux.
+- SponsorBlock checks a new video as soon as playback starts, and the background service writes no unnecessary live history.
+
+v0.5.3
 - A video now plays its HLS stream when YouTube sends a broken DASH format or broken stream data, instead of failing. Broken subtitle or single-file entries no longer stop playback.
 - A recorded live broadcast now plays as a normal video, up to 4K and HDR. Before, the add-on treated the recording as live and found no stream.
 - A broken video length or SponsorBlock time no longer stops playback or skips to the end of the video.

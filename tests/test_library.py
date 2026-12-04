@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / 'resources' / 'lib'))
 import library  # noqa: E402
@@ -195,6 +196,7 @@ class CacheTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.cache = library.Cache(self.tmp.name + '/cache')
+        self.addCleanup(self.cache.close)
         self.calls = []
 
     def fetch(self, value):
@@ -219,14 +221,15 @@ class CacheTests(unittest.TestCase):
         self.assertEqual('y', self.cache.get('other', 60, self.fetch('y'), now=1))
 
     def test_prune_removes_only_old_entries(self):
-        self.cache.get('old', 60, self.fetch(1), now=0)
-        self.cache.get('new', 60, self.fetch(2), now=0)
-        directory = Path(self.tmp.name, 'cache')
-        old, new = (directory / (hashlib.sha1(key.encode()).hexdigest() + '.json') for key in ('old', 'new'))
-        os.utime(old, (1000, 1000))
-        os.utime(new, (9000, 9000))
+        self.cache.get('old', 50000, self.fetch(1), now=1000)
+        self.cache.get('new', 50000, self.fetch(2), now=9000)
+        self.cache.get('expired', 100, self.fetch(3), now=9000)
+        legacy = Path(self.tmp.name, 'cache', 'legacy.json')
+        legacy.write_text('{"time": 1000, "value": 1}')
+        os.utime(legacy, (1000, 1000))
         self.cache.prune(5000, now=10000)
-        self.assertEqual([new.name], [path.name for path in directory.iterdir()])
+        self.assertEqual({'new': 2}, self.cache.get_many(['old', 'new', 'expired'], now=10000))
+        self.assertFalse(legacy.exists())
         library.Cache(self.tmp.name + '/absent').prune(1)
 
     def test_unwritable_cache_still_returns_the_value(self):
@@ -235,10 +238,97 @@ class CacheTests(unittest.TestCase):
 
     def test_corrupt_file_and_hostile_keys(self):
         self.cache.get('../../escape', 60, self.fetch(1), now=0)
-        files = list(Path(self.tmp.name, 'cache').iterdir())
-        self.assertEqual(1, len(files))
-        files[0].write_text('garbage')
+        db_path = Path(self.tmp.name, 'cache', 'cache.db')
+        self.assertTrue(db_path.exists())
+        self.assertFalse((Path(self.tmp.name) / 'escape').exists())
+        self.cache.close()
+        db_path.write_text('garbage')
         self.assertEqual(3, self.cache.get('../../escape', 60, self.fetch(3), now=1))
+        self.assertEqual(3, self.cache.get('../../escape', 60, self.fetch(4), now=2))
+
+    def test_batch_get_many_set_many_and_wal_mode(self):
+        self.cache.set_many({'a': [1, 2], 'b': None}, 60, now=10)
+        self.assertEqual({'a': [1, 2], 'b': None}, self.cache.get_many(['a', 'b', 'c'], now=50))
+        self.assertEqual({}, self.cache.get_many(['a', 'b'], now=71))
+        import sqlite3
+        conn = sqlite3.connect(self.cache.db_path)
+        try:
+            mode = conn.execute('PRAGMA journal_mode').fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual('wal', mode.lower())
+
+    def test_only_damaged_file_errors_count_as_corruption(self):
+        import sqlite3
+        for exc, corrupt in (
+                (sqlite3.DatabaseError('database disk image is malformed'), True),
+                (sqlite3.DatabaseError('file is not a database'), True),
+                (sqlite3.OperationalError('database corrupt at page 7'), True),
+                (sqlite3.IntegrityError('UNIQUE constraint failed: cache.key'), False),
+                (sqlite3.IntegrityError('malformed constraint'), False),
+                (sqlite3.ProgrammingError('Cannot operate on a closed database.'), False),
+                (sqlite3.InterfaceError('Error binding parameter 0'), False),
+                (sqlite3.OperationalError('database is locked'), False),
+                (sqlite3.OperationalError('disk I/O error'), False),
+                (sqlite3.DatabaseError('unknown'), False)):
+            with self.subTest(exc=repr(exc)):
+                self.assertIs(corrupt, library._is_corrupt_db(exc))
+
+    def test_a_constraint_error_keeps_the_cache_file(self):
+        import sqlite3
+        self.cache.set('k', 1, 60, now=0)
+        before = os.stat(self.cache.db_path).st_ino
+        conn = self.cache._connect()
+        with patch.object(self.cache, '_connect', return_value=_Raising(
+                conn, sqlite3.IntegrityError('UNIQUE constraint failed'))):
+            self.cache.set('other', 2, 60, now=0)
+            self.assertEqual({}, self.cache.get_many(['k'], now=1))
+        self.assertEqual(before, os.stat(self.cache.db_path).st_ino)
+        self.assertEqual({'k': 1}, self.cache.get_many(['k'], now=1))
+
+    def test_a_replaced_cache_file_gets_a_new_connection(self):
+        self.cache.set('k', 1, 60, now=0)
+        other = library.Cache(self.cache.directory)  # another process
+        self.addCleanup(other.close)
+        other.set('k', 1, 60, now=0)
+        other._reset_corrupt()
+        other.set('fresh', 2, 60, now=0)
+
+        self.cache.set('after', 3, 60, now=0)
+
+        self.assertEqual({'fresh': 2, 'after': 3},
+                         other.get_many(['k', 'fresh', 'after'], now=1))
+        self.assertTrue(os.path.exists(self.cache.db_path + '-wal'),
+                        'the stale connection must not delete the new WAL')
+        self.assertEqual(1, len(self.cache._orphaned))
+        for conn in self.cache._orphaned:
+            conn.close()
+
+    def test_store_update_skips_rewrite_when_unchanged(self):
+        store = library.Store(str(Path(self.tmp.name) / 'profile'))
+        store.add('follows', {'id': CHANNEL, 'title': 'Name', 'thumbnail': 'art'})
+        path = Path(self.tmp.name, 'profile', 'follows.json')
+        before = path.stat().st_ino
+        store.update('follows', {CHANNEL: {'id': CHANNEL, 'title': 'Name', 'thumbnail': 'art'}})
+        self.assertEqual(before, path.stat().st_ino)
+
+
+class _Raising(object):
+    """A connection whose statements fail with one SQLite error."""
+
+    def __init__(self, conn, exc):
+        self._conn, self._exc = conn, exc
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def execute(self, *args):
+        raise self._exc
+
+    executemany = execute
 
 
 if __name__ == '__main__':
