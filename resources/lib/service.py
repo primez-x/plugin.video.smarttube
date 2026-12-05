@@ -40,7 +40,7 @@ import extras  # noqa: E402
 import library  # noqa: E402
 
 STORE = library.Store(PROFILE)
-SAVE_INTERVAL = 120
+SAVE_INTERVAL = 30
 # Longer than the longest plugin cache lifetime (channel metadata, 7 days).
 CACHE_MAX_AGE = 8 * 86400
 PRUNE_INTERVAL = 6 * 3600
@@ -320,8 +320,10 @@ def main():
 
             if not playing_file and time.time() >= next_prune:
                 cache.prune(CACHE_MAX_AGE)
-                if manifest_dir:
-                    dash.prune_manifests(manifest_dir, MANIFEST_MAX_AGE)
+                # Version 0.5.3 left manifests in the persistent cache directory.
+                for directory in {cache_dir, manifest_dir}:
+                    if directory:
+                        dash.prune_manifests(directory, MANIFEST_MAX_AGE)
                 next_prune = time.time() + PRUNE_INTERVAL
 
             active = track_vod or skips is not None or pending_sb is not None

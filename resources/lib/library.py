@@ -435,8 +435,11 @@ class Cache(object):
         """Store one cached value under key."""
         self.set_many({key: value}, ttl, now=now)
 
-    def get(self, key, ttl, fetch, now=None):
-        """Return a cached value younger than ttl seconds, else fetch and store."""
+    def get(self, key, ttl, fetch, now=None, store=None):
+        """Return a cached value younger than ttl seconds, else fetch and store.
+
+        With store, a fetched value is cached only when store(value) is true.
+        """
         actual_now = time.time() if now is None else now
         if os.path.exists(self.db_path):
             try:
@@ -457,7 +460,8 @@ class Cache(object):
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 pass
         value = fetch()
-        self.set(key, value, ttl, now=now)
+        if store is None or store(value):
+            self.set(key, value, ttl, now=now)
         return value
 
     def prune(self, max_age, now=None):

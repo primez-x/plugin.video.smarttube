@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.video.smarttube" name="SmartTube" version="0.5.4" provider-name="primez-x">
+<addon id="plugin.video.smarttube" name="SmartTube" version="0.5.5" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -18,7 +18,12 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.5.4
+        <news>v0.5.5
+- Lists no longer stay empty after one failed YouTube answer: Trending, Search, Explore, Related, Channels and Playlists try again on the next visit.
+- The channel list now loads missing channel pictures and names in the background after the list is shown, until all channels are done.
+- The background service saves the resume position every 30 seconds again, and removes old DASH files left by version 0.5.3.
+
+v0.5.4
 - Faster browsing, listings and playback startup: HTTP requests reuse keep-alive connections with gzip compression, and SmartTube reuses the Kodi Python invoker between clicks.
 - Faster DeArrow and section pages: cache storage moves to SQLite WAL with batch reads, bounded DeArrow deadlines and outage backoff, plus caching for Trending, Explore, Related, Subscriptions, Search, Channels and Playlists.
 - Faster live channel playback: Live now stops early on a page of recorded streams and keeps reading past scheduled streams, live channel playback tries the HLS client first, and DASH manifests live in RAM/tmpfs on Linux.

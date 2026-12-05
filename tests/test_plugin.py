@@ -598,11 +598,35 @@ class PluginTests(unittest.TestCase):
             self.run_route('play/', 'channel_id=' + CHANNEL + '&live=1')
         self.assertEqual(2, opener.call_count)
 
-    def test_channels_backfill_is_capped(self):
+    def test_an_empty_answer_is_not_cached_for_any_list_route(self):
+        rows = [{'type': 'video', 'id': 'v1', 'title': 'One'}]
+        routes_and_calls = (
+            ('search', ('search/', 'q=cats'), lambda: (rows, '')),
+            ('browse', ('browse/', 'browse_id=VLx'), lambda: (rows, '')),
+            ('explore', ('explore/news/', ''), lambda: (rows, '')),
+            ('related', ('related/', 'video_id=abc'), lambda: rows),
+        )
+        for name, (path, query), good in routes_and_calls:
+            empty = ([], '') if name != 'related' else []
+            with patch.object(innertube, name, side_effect=[empty, good()]) as call:
+                self.run_route(path, query)
+                self.run_route(path, query)
+            self.assertEqual(2, call.call_count, name)
+        with patch.object(innertube, 'trending_chart', return_value='VLchart'), \
+                patch.object(innertube, 'trending', side_effect=[([], ''), (rows, '')]) as trend:
+            self.run_route('trending/')
+            self.run_route('trending/')
+        self.assertEqual(2, trend.call_count)
+
+    def test_channels_backfill_finishes_after_the_listing_is_shown(self):
+        total = self.plugin.CHANNEL_BACKFILL_LIMIT * 2 + 5
         follows = [{'id': 'UC' + str(n).zfill(22), 'title': '', 'thumbnail': ''}
-                   for n in range(self.plugin.CHANNEL_BACKFILL_LIMIT + 5)]
+                   for n in range(total)]
         self.plugin.STORE.import_follows(follows)
+        self.xbmc.Monitor.return_value.abortRequested.return_value = False
         calls = []
+        shown_at = []
+        self.kodi.endOfDirectory.side_effect = lambda *a, **kw: shown_at.append(len(calls))
 
         def fetch_meta(cid, hl='en', gl='US'):
             calls.append(cid)
@@ -610,7 +634,36 @@ class PluginTests(unittest.TestCase):
 
         with patch.object(innertube, 'channel_metadata', side_effect=fetch_meta):
             self.run_route('channels/')
-        self.assertEqual(self.plugin.CHANNEL_BACKFILL_LIMIT, len(calls))
+        self.assertEqual([self.plugin.CHANNEL_BACKFILL_LIMIT], shown_at)
+        self.assertEqual(total, len(calls))
+        self.assertTrue(all(entry['thumbnail'] for entry in self.plugin.STORE.load('follows')))
+
+    def test_channels_backfill_stops_on_abort_and_skips_failed_channels(self):
+        limit = self.plugin.CHANNEL_BACKFILL_LIMIT
+        follows = [{'id': 'UC' + str(n).zfill(22), 'title': '', 'thumbnail': ''}
+                   for n in range(limit * 3)]
+        self.plugin.STORE.import_follows(follows)
+        monitor = self.xbmc.Monitor.return_value
+        calls = []
+
+        def fetch_meta(cid, hl='en', gl='US'):
+            calls.append(cid)
+            if len(calls) <= limit:
+                raise OSError('gone')
+            return {'id': cid, 'title': cid, 'thumbnail': 'https://example.test/' + cid}
+
+        monitor.abortRequested.return_value = False
+        with patch.object(innertube, 'channel_metadata', side_effect=fetch_meta):
+            self.run_route('channels/')
+        self.assertEqual(limit * 3, len(set(calls)))
+
+        calls.clear()
+        self.plugin.STORE.import_follows(
+            [{'id': 'UD' + str(n).zfill(22), 'title': '', 'thumbnail': ''} for n in range(limit * 3)])
+        monitor.abortRequested.return_value = True
+        with patch.object(innertube, 'channel_metadata', side_effect=fetch_meta):
+            self.run_route('channels/')
+        self.assertEqual(limit, len(calls))
 
     def test_directory_items_use_offscreen_and_ryd_caches_votes(self):
         self.run_route('')

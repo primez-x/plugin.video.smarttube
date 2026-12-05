@@ -54,6 +54,8 @@ TRENDING_TTL = 20 * 60
 LISTING_TTL = 5 * 60
 RYD_TTL = 6 * 3600
 CHANNEL_BACKFILL_LIMIT = 12
+# Batches fetched after the channel list is shown (about 240 channels).
+CHANNEL_BACKFILL_ROUNDS = 20
 # Fields kept for saved videos, channels and playlists.
 _ITEM_FIELDS = ('type', 'id', 'title', 'author', 'thumbnail', 'duration',
                 'channel_id', 'views', 'published', 'is_live')
@@ -279,6 +281,10 @@ def _show_items(handle, base, items, next_url='', extra=None, saved=None):
         entries.append(_make_folder(next_url, _addon().getLocalizedString(32012)))
     _add_entries(handle, entries)
     _finish_listing(handle)
+
+
+def _has_listing_items(listing):
+    return bool(listing[0])
 
 
 def _show_listing(handle, base, route, listing):
@@ -583,30 +589,46 @@ def _history_context(base):
         root, 'remove', 'history', item)), clear]
 
 
-def _channels(handle, base, language=None, region=None):
-    follows = STORE.load('follows')
+def _backfill_channels(follows, limit, tried, language=None, region=None):
+    """Fetch the missing title or thumbnail of up to limit followed channels.
+
+    Return (follows, more). tried holds the channels that an earlier call
+    fetched, so a channel that fails is not fetched again. more is true when
+    this call used the whole limit and so more channels may need a fetch.
+    """
     missing = [entry['id'] for entry in follows
-               if not entry.get('title') or not entry.get('thumbnail')]
-    if missing:
-        cached = CACHE.get_many(['channel:' + cid for cid in missing])
-        found = {cid: cached['channel:' + cid]
-                 for cid in missing if ('channel:' + cid) in cached}
-        uncached = [cid for cid in missing if cid not in found][:CHANNEL_BACKFILL_LIMIT]
-        if uncached:
-            if language is None or region is None:
-                language, region = _locale()
-            fetched, _ = innertube._parallel(
-                lambda cid: innertube.channel_metadata(cid, hl=language, gl=region),
-                uncached)
-            if fetched:
-                CACHE.set_many(
-                    {'channel:' + cid: meta for cid, meta in fetched.items()}, CHANNEL_TTL)
-                found.update(fetched)
-        if found:
-            STORE.update('follows', found)
-            follows = [dict(entry, **found[entry['id']])
-                       if entry['id'] in found else entry
-                       for entry in follows]
+               if (not entry.get('title') or not entry.get('thumbnail'))
+               and entry['id'] not in tried]
+    if not missing:
+        return follows, False
+    cached = CACHE.get_many(['channel:' + cid for cid in missing])
+    found = {cid: cached['channel:' + cid]
+             for cid in missing if ('channel:' + cid) in cached}
+    uncached = [cid for cid in missing if cid not in found][:limit]
+    tried.update(uncached)
+    if uncached:
+        if language is None or region is None:
+            language, region = _locale()
+        fetched, _ = innertube._parallel(
+            lambda cid: innertube.channel_metadata(cid, hl=language, gl=region),
+            uncached)
+        if fetched:
+            CACHE.set_many(
+                {'channel:' + cid: meta for cid, meta in fetched.items()}, CHANNEL_TTL)
+            found.update(fetched)
+    if found:
+        STORE.update('follows', found)
+        follows = [dict(entry, **found[entry['id']])
+                   if entry['id'] in found else entry
+                   for entry in follows]
+    return follows, len(uncached) == limit
+
+
+def _channels(handle, base, language=None, region=None):
+    # The first batch comes before the list; the rest follows after the list is shown.
+    tried = set()
+    follows, more = _backfill_channels(
+        STORE.load('follows'), CHANNEL_BACKFILL_LIMIT, tried, language, region)
     root = routes.base_root(base)
     entries = [_make_folder(routes.build_url(root, 'import_subscriptions'),
                             _addon().getLocalizedString(32081), 'DefaultAddSource.png')]
@@ -617,6 +639,12 @@ def _channels(handle, base, language=None, region=None):
     entries.extend(_make_item(root, channel, saved, labels) for channel in channels)
     _add_entries(handle, entries)
     _finish_listing(handle)
+    monitor = xbmc.Monitor()
+    for _ in range(CHANNEL_BACKFILL_ROUNDS):
+        if not more or monitor.abortRequested():
+            break
+        follows, more = _backfill_channels(
+            follows, CHANNEL_BACKFILL_LIMIT, tried, language, region)
 
 
 def _search_menu(handle, base):
@@ -714,13 +742,14 @@ def _section(handle, base, route, language=None, region=None):
             chart = CACHE.get('chart:' + region, CHART_TTL, lambda: innertube.trending_chart(
                 hl=language, gl=region))
             return innertube.trending(hl=language, gl=region, chart=chart)[0]
-        items = CACHE.get('trending:%s:%s' % (region, language), TRENDING_TTL, fetch_trending)
+        items = CACHE.get('trending:%s:%s' % (region, language), TRENDING_TTL,
+                          fetch_trending, store=bool)
         _show_items(handle, base, items)
     elif route.action == 'recommended':
         history = STORE.load('history')
         items = library.recommended(history, lambda video_id: CACHE.get(
             'related:%s:%s:%s' % (video_id, language, region), RELATED_TTL,
-            lambda: innertube.related(video_id, hl=language, gl=region)))
+            lambda: innertube.related(video_id, hl=language, gl=region), store=bool))
         if not items:
             # New installs have no history yet; show what is popular instead.
             return _section(handle, base, routes.Route('trending'),
@@ -729,13 +758,13 @@ def _section(handle, base, route, language=None, region=None):
     elif route.action == 'related':
         items = CACHE.get(
             'related:%s:%s:%s' % (route.video_id, language, region), RELATED_TTL,
-            lambda: innertube.related(route.video_id, hl=language, gl=region))
+            lambda: innertube.related(route.video_id, hl=language, gl=region), store=bool)
         _show_items(handle, base, items)
     elif route.action == 'explore':
         # Category pages return up to a few hundred videos in one response.
         items = CACHE.get(
             'explore:%s:%s:%s' % (route.category, language, region), EXPLORE_TTL,
-            lambda: innertube.explore(route.category, hl=language, gl=region)[0])
+            lambda: innertube.explore(route.category, hl=language, gl=region)[0], store=bool)
         _show_page(handle, base, items, route)
     elif route.action == 'live_now':
         _live_now(handle, base, route, language=language, region=region)
@@ -776,7 +805,8 @@ def main(argv=None):
                 LISTING_TTL,
                 lambda: list(innertube.search(
                     route.query, continuation=route.continuation,
-                    hl=language, gl=region)))
+                    hl=language, gl=region)),
+                store=_has_listing_items)
             _show_listing(handle, base, route, listing)
         elif route.action == 'browse':
             listing = CACHE.get(
@@ -784,7 +814,8 @@ def main(argv=None):
                 LISTING_TTL,
                 lambda: list(innertube.browse(
                     route.browse_id, continuation=route.continuation,
-                    hl=language, gl=region)))
+                    hl=language, gl=region)),
+                store=_has_listing_items)
             _show_listing(handle, base, route, listing)
         elif route.action == 'channel':
             listing = CACHE.get(
@@ -793,7 +824,8 @@ def main(argv=None):
                 lambda: list(innertube.browse(
                     route.channel_id, params=CHANNEL_VIDEOS_PARAMS,
                     continuation=route.continuation,
-                    hl=language, gl=region)))
+                    hl=language, gl=region)),
+                store=_has_listing_items)
             _show_listing(handle, base, route, listing)
         elif route.action == 'playlist':
             browse_id = route.playlist_id
@@ -804,7 +836,8 @@ def main(argv=None):
                 LISTING_TTL,
                 lambda: list(innertube.browse(
                     browse_id, continuation=route.continuation,
-                    hl=language, gl=region)))
+                    hl=language, gl=region)),
+                store=_has_listing_items)
             _show_listing(handle, base, route, listing)
         elif route.action == 'play_channel':
             _play_channel_live(handle, route.channel_id, language=language, region=region)

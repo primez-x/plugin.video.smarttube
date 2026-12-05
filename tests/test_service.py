@@ -1,6 +1,7 @@
 """Failure modes of the watch history in the background service, with a scripted player."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -146,6 +147,29 @@ class ServiceHistoryTests(ServiceTestCase):
                 total=0)
         self.assertEqual(1, len(writes))
         self.assertTrue(writes[0][1].get('create'))
+
+    def test_progress_is_saved_at_least_every_thirty_seconds(self):
+        writes = []
+        original_record = library.Store.record_progress
+
+        def spy_record(store_self, item, position, total, **kwargs):
+            writes.append(position)
+            return original_record(store_self, item, position, total, **kwargs)
+
+        # The test clock moves ten seconds per time() call, so each tick is at least ten seconds.
+        ticks = [(STREAM, 100 + n) for n in range(12)] + [('', None)]
+        with patch.object(library.Store, 'record_progress', spy_record):
+            self.run_service(ticks)
+        self.assertGreaterEqual(len(writes), 3)
+
+    def test_old_manifests_in_the_profile_cache_are_pruned(self):
+        cache = Path(self.profile, 'cache')
+        cache.mkdir()
+        old = cache / 'dash-dQw4w9WgXcQ.mpd'
+        old.write_text('<MPD/>')
+        os.utime(old, (-10000, -10000))  # the test clock starts at 0
+        self.run_service([('', None)] * 12)
+        self.assertFalse(old.exists())
 
     def test_sponsorblock_segments_are_cached_across_replays(self):
         # First run fetches and caches SEGMENTS in SQLite.

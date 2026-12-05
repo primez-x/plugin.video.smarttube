@@ -220,6 +220,12 @@ class CacheTests(unittest.TestCase):
             self.cache.get('other', 60, broken, now=0)
         self.assertEqual('y', self.cache.get('other', 60, self.fetch('y'), now=1))
 
+    def test_a_rejected_value_is_returned_but_not_stored(self):
+        self.assertEqual([], self.cache.get('k', 60, self.fetch([]), now=0, store=bool))
+        self.assertEqual([1], self.cache.get('k', 60, self.fetch([1]), now=1, store=bool))
+        self.assertEqual([1], self.cache.get('k', 60, self.fetch([2]), now=2, store=bool))
+        self.assertEqual([[], [1]], self.calls)
+
     def test_prune_removes_only_old_entries(self):
         self.cache.get('old', 50000, self.fetch(1), now=1000)
         self.cache.get('new', 50000, self.fetch(2), now=9000)
