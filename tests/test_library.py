@@ -147,6 +147,63 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(0, self.store.import_follows(channels[-2:]))
 
 
+    def test_periodic_progress_saves_do_not_rewrite_the_history_file(self):
+        # 0995d75 parsed and rewrote the whole history JSON (up to 500 videos) every 30 s.
+        library._write_json(str(self.dir / 'history.json'), [
+            dict(video('old%04d' % n), position=10, total=600, watched_at=n)
+            for n in range(library.LIMITS['history'])])
+        item = video('playing0001')
+        self.store.record_progress(item, now=1000)
+        with patch.object(library, '_write_json', wraps=library._write_json) as writes:
+            for second in range(30, 30 * 21, 30):
+                self.store.record_progress(item, second, 3600, now=1000 + second, create=False)
+        self.assertLessEqual(writes.call_count, 1)
+        history = self.store.load('history')
+        self.assertEqual(('playing0001', 600, 3600, 1600),
+                         tuple(history[0][key] for key in ('id', 'position', 'total', 'watched_at')))
+        self.assertEqual(library.LIMITS['history'], len(history))
+        fresh = library.Store(str(self.dir)).load('history')  # another process
+        self.assertEqual(history, fresh)
+
+    def test_logged_progress_never_restores_a_removed_video(self):
+        self.store.record_progress(video('a'), 10, 600, now=1)
+        self.store.record_progress(video('b'), 10, 600, now=2)
+        self.store.record_progress(video('a'), 20, 600, now=3, create=False)
+        self.store.remove('history', 'a')
+        self.store.record_progress(video('a'), 30, 600, now=4, create=False)
+        self.assertEqual(['b'], [entry['id'] for entry in self.store.load('history')])
+        self.store.record_progress(video('b'), 40, 600, now=5, create=False)
+        self.store.clear('history')
+        self.store.record_progress(video('b'), 50, 600, now=6, create=False)
+        self.assertEqual([], library.Store(str(self.dir)).load('history'))
+
+    def test_a_progress_log_left_by_a_crash_is_replayed_in_order(self):
+        self.store.record_progress(video('a'), 10, 600, now=1)
+        self.store.record_progress(video('b'), 10, 600, now=2)
+        self.store.record_progress(video('a'), 70, 600, now=3, create=False)
+        log = self.dir / 'history.log'
+        with open(log, 'a', encoding='utf-8') as handle:
+            handle.write('\n{"id": "b", "posit')  # a record cut by a power loss
+        history = library.Store(str(self.dir)).load('history')
+        self.assertEqual([('a', 70), ('b', 10)], [(e['id'], e['position']) for e in history])
+        self.store.add('watch_later', video('w'))
+        self.store.record_progress(video('b'), 80, 600, now=4, create=False)
+        self.assertEqual([('b', 80), ('a', 70)],
+                         [(e['id'], e['position']) for e in library.Store(str(self.dir)).load('history')])
+
+    def test_unchanged_lists_are_parsed_once(self):
+        # 0995d75 parsed follows, Watch later, playlists and history on every listing.
+        self.store.add('follows', {'id': CHANNEL, 'title': 'A'})
+        with patch.object(library.json, 'load', wraps=library.json.load) as parsed:
+            first = self.store.load('follows')
+            first[0]['title'] = 'changed by a caller'
+            second = self.store.load('follows')
+        self.assertEqual(1, parsed.call_count)
+        self.assertEqual('A', second[0]['title'], 'callers get their own copies')
+        library.Store(str(self.dir)).add('follows', {'id': OTHER, 'title': 'B'})  # another process
+        self.assertEqual([OTHER, CHANNEL], [entry['id'] for entry in self.store.load('follows')])
+
+
 class HistoryViewTests(unittest.TestCase):
     def test_continue_needs_real_progress_short_of_the_end(self):
         history = [

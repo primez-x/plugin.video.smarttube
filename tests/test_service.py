@@ -70,6 +70,7 @@ class ServiceTestCase(unittest.TestCase):
         addon.getAddonInfo.side_effect = lambda key: {
             'id': 'plugin.video.smarttube', 'path': str(ROOT) + '/', 'profile': self.profile}.get(key, '')
         addon.getSettingBool.side_effect = lambda setting_id: segments is not None
+        addon.getSetting.return_value = ''
         modules = {'xbmc': xbmc, 'xbmcgui': MagicMock(Window=lambda _: window),
                    'xbmcvfs': MagicMock(translatePath=lambda path: path),
                    'xbmcaddon': SimpleNamespace(Addon=lambda: addon)}
@@ -177,6 +178,40 @@ class ServiceHistoryTests(ServiceTestCase):
         # Second run passes segments=[] as fallback; only a cache hit skips at 1030.
         self.run_service([(STREAM, 1028), (STREAM, 1029), (STREAM, 1030), ('', None)], segments=[])
         self.assertEqual([(2, 1121.464)], self.seeks)
+
+
+class ServiceRefreshTests(ServiceTestCase):
+    """Background refresh shares the Python GIL with playback and the plugin."""
+
+    def test_background_refresh_runs_only_while_nothing_plays(self):
+        import threading
+        import time as real_time
+        import refresh
+        state = {'tick': 0}
+        steps = []
+
+        class Refresher(object):
+            def __init__(self, store, cache, log=None):
+                pass
+
+            def step(self, stop, hl='en', gl='US'):
+                started = state['tick']
+                steps.append([started, (hl, gl), None])
+                steps[-1][2] = stop.wait(5)  # True: playback or the service exit stopped the step
+
+        def on_tick(tick):
+            state['tick'] = tick + 1
+            real_time.sleep(0.05)  # let the refresh thread run between ticks
+
+        before = set(threading.enumerate())
+        with patch.object(refresh, 'Refresher', Refresher):
+            self.run_service([('', None), ('', None), (STREAM, 100), (STREAM, 101), ('', None)],
+                             on_tick=on_tick)
+        self.assertEqual(set(), set(threading.enumerate()) - before, 'no thread outlives the service')
+        self.assertEqual(2, len(steps))
+        self.assertTrue(all(stopped for _, _, stopped in steps))
+        self.assertEqual([0, 4], [started for started, _, _ in steps])
+        self.assertEqual(('en', 'US'), steps[0][1])
 
 
 class ServiceSkipTests(ServiceTestCase):

@@ -8,13 +8,14 @@
     caches SponsorBlock segments off the main loop and seeks past each
     segment. When the resolver also stores SmartTube.Item, the service is the
     only writer of the watch history and saves VOD playback positions. The
-    service also serves the DASH manifests that the resolver writes.
+    service also serves the DASH manifests that the resolver writes. While
+    nothing plays, a background thread refreshes Subscriptions, Live now,
+    channel names and pictures and DeArrow lookups (see refresh.py).
 
     SPDX-License-Identifier: GPL-2.0-only
 """
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-import hashlib
 import json
 import os
 import shutil
@@ -38,6 +39,7 @@ del _init_addon
 import dash  # noqa: E402
 import extras  # noqa: E402
 import library  # noqa: E402
+import refresh  # noqa: E402
 
 STORE = library.Store(PROFILE)
 SAVE_INTERVAL = 30
@@ -46,17 +48,13 @@ CACHE_MAX_AGE = 8 * 86400
 PRUNE_INTERVAL = 6 * 3600
 PRUNE_BOOT_DELAY = 60
 MANIFEST_MAX_AGE = 3600
-SB_TTL = 2 * 3600
 ACTIVE_POLL_INTERVAL = 1
 IDLE_POLL_INTERVAL = 5
 # Kodi runs Player and Monitor callbacks only inside waitForAbort, so a wait
 # that a playback start can end early uses slices of this length.
 WAKE_CHECK_INTERVAL = 0.25
 
-_SETTING_IDS = (
-    'sponsorblock', 'sponsorblock_sponsor', 'sponsorblock_intro_outro',
-    'sponsorblock_interaction', 'sponsorblock_filler', 'sponsorblock_notify',
-)
+_SETTING_IDS = extras.CATEGORY_SETTINGS + ('sponsorblock_notify',)
 
 
 def _settings():
@@ -67,6 +65,8 @@ def _settings():
             values[setting_id] = addon.getSettingBool(setting_id)
         except Exception:
             values[setting_id] = True
+    values['language'] = addon.getSetting('language') or 'en'
+    values['region'] = addon.getSetting('region') or 'US'
     return values
 
 
@@ -102,11 +102,6 @@ def _record(item, position=None, total=None, create=False):
     except (OSError, ValueError) as exc:
         xbmc.log('[%s] Watch history not saved: %s' % (ADDON_ID, exc),
                  xbmc.LOGWARNING)
-
-
-def _sb_cache_key(video_id, categories):
-    digest = hashlib.sha1(','.join(sorted(categories)).encode('utf-8')).hexdigest()[:12]
-    return 'sb:%s:%s' % (video_id, digest)
 
 
 def _wait(monitor, wake, seconds):
@@ -203,6 +198,11 @@ def main():
     cached_settings = _settings()
     sb_pool = ThreadPoolExecutor(max_workers=1)
     next_prune = time.time() + PRUNE_BOOT_DELAY
+    refresher = refresh.Refresher(STORE, cache, log=lambda message: xbmc.log(
+        '[%s] %s' % (ADDON_ID, message), xbmc.LOGWARNING))
+    refresh_pool = ThreadPoolExecutor(max_workers=1)
+    refresh_stop = threading.Event()
+    refresh_future = None
 
     loaded_for = ''
     skips = None
@@ -222,7 +222,7 @@ def main():
             xbmc.log('[%s] SponsorBlock lookup failed: %s' % (ADDON_ID, exc),
                      xbmc.LOGWARNING)
             return None, False
-        cache.set(sb_key, segments, SB_TTL)
+        cache.set(sb_key, segments, extras.SPONSORBLOCK_TTL)
         xbmc.log('[%s] %d SponsorBlock segment(s) for %s'
                  % (ADDON_ID, len(segments), video_id), xbmc.LOGINFO)
         return extras.SegmentSkips(segments), False
@@ -236,6 +236,14 @@ def main():
             playback_started.clear()
 
             playing_file = _playing_file(player)
+            if playing_file:
+                # Playback comes first: a running refresh ends after the current batch.
+                refresh_stop.set()
+            elif refresh_future is None or refresh_future.done():
+                refresh_stop.clear()
+                refresh_future = refresh_pool.submit(
+                    refresher.step, refresh_stop,
+                    cached_settings['language'], cached_settings['region'])
             if playing_file != loaded_for:
                 if (watched is not None and not watched.get('is_live')
                         and position is not None and dirty_position):
@@ -259,7 +267,7 @@ def main():
                     is_live = bool(watched and watched.get('is_live'))
                     categories = extras.categories_for(cached_settings)
                     if categories and not is_live:
-                        sb_key = _sb_cache_key(video_id, categories)
+                        sb_key = extras.sb_cache_key(video_id, categories)
                         cached_sb = cache.get_many([sb_key])
                         if sb_key in cached_sb:
                             segments = cached_sb[sb_key]
@@ -335,6 +343,9 @@ def main():
                 and position is not None and dirty_position):
             _record(watched, position, total)
         sb_pool.shutdown(wait=False)
+        refresh_stop.set()
+        # Requests of the refresh end within refresh.BACKGROUND_TIMEOUT.
+        refresh_pool.shutdown(wait=True)
         cache.close()
         if manifests is not None:
             home.clearProperty('SmartTube.ManifestPort')

@@ -14,6 +14,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import re
+import time
 import unicodedata
 import urllib.error
 from xml.etree import ElementTree
@@ -592,7 +593,7 @@ def search(query, continuation='', hl='en', gl='US', opener=None):
 
 
 def browse(browse_id, params='', continuation='', hl='en', gl='US',
-           opener=None):
+           opener=None, timeout=15):
     if continuation:
         payload = {'continuation': continuation}
     else:
@@ -600,7 +601,7 @@ def browse(browse_id, params='', continuation='', hl='en', gl='US',
         if params:
             payload['params'] = params
     data = innertube_post('browse', LISTING_CLIENT, payload,
-                          hl=hl, gl=gl, opener=opener)
+                          hl=hl, gl=gl, opener=opener, timeout=timeout)
     return parse_listing_response(data)
 
 
@@ -707,9 +708,16 @@ def channel_ids(value):
     return result
 
 
-def _parallel(function, keys):
-    """Run function per key; return ({key: result}, [failed keys]) in key order."""
+def _parallel(function, keys, deadline=None, workers=_WORKERS):
+    """Run function per key; return ({key: result}, [failed keys]) in key order.
+
+    With a deadline (a time.monotonic() value), no key starts after the
+    deadline and such keys count as failed. function must end each request
+    by the deadline. Every worker has ended when _parallel returns.
+    """
     def run(key):
+        if deadline is not None and time.monotonic() >= deadline:
+            return False, None
         try:
             return True, function(key)
         except (InnertubeError, OSError, ValueError):
@@ -719,20 +727,24 @@ def _parallel(function, keys):
     if len(keys) == 1:
         ok, value = run(keys[0])
         return ({keys[0]: value}, []) if ok else ({}, [keys[0]])
-    with ThreadPoolExecutor(max_workers=min(_WORKERS, len(keys))) as pool:
+    with ThreadPoolExecutor(max_workers=min(workers, len(keys))) as pool:
         outcomes = list(pool.map(run, keys))
     results = dict((key, value) for key, (ok, value) in zip(keys, outcomes) if ok)
     return results, [key for key, (ok, _) in zip(keys, outcomes) if not ok]
 
 
-def channel_live(channel_id, hl='en', gl='US', opener=None):
-    """Return the channel's current stream, or None; read at most three pages."""
+def channel_live(channel_id, hl='en', gl='US', opener=None, deadline=None):
+    """Return the channel's current stream, or None; read at most three pages.
+
+    Every page request ends by deadline (a time.monotonic() value).
+    """
     continuation = ''
     seen = set()
     for _ in range(3):
         page, token = browse(
             channel_id, params=CHANNEL_STREAMS_PARAMS,
-            continuation=continuation, hl=hl, gl=gl, opener=opener)
+            continuation=continuation, hl=hl, gl=gl, opener=opener,
+            timeout=net.time_left(deadline, 15))
         current = sorted((item for item in page
                           if item['type'] == 'video' and item.get('is_live')),
                          key=lambda item: item['id'])
@@ -756,11 +768,14 @@ def channel_live(channel_id, hl='en', gl='US', opener=None):
     return None
 
 
-def live_now(channels, hl='en', gl='US', opener=None, lookup=None):
-    """Return one current stream per channel plus IDs whose lookup failed."""
+def live_now(channels, hl='en', gl='US', opener=None, lookup=None, deadline=None):
+    """Return one current stream per channel plus IDs whose lookup failed.
+
+    With a deadline, channels that the deadline leaves unchecked count as failed.
+    """
     lookup = lookup or (lambda channel_id: channel_live(
-        channel_id, hl=hl, gl=gl, opener=opener))
-    results, failures = _parallel(lookup, channel_ids(channels))
+        channel_id, hl=hl, gl=gl, opener=opener, deadline=deadline))
+    results, failures = _parallel(lookup, channel_ids(channels), deadline=deadline)
     items = [dict(item, channel_id=channel_id)
              for channel_id, item in results.items() if item]
     return sorted(items, key=lambda item: (
@@ -805,11 +820,11 @@ def parse_channel_feed(raw):
     return items
 
 
-def channel_feed(channel_id, opener=None):
-    """Return the latest uploads of one public channel."""
+def channel_feed(channel_id, opener=None, deadline=None):
+    """Return the latest uploads of one public channel; the request ends by deadline."""
     channel_id, = channel_ids([channel_id])
-    return parse_channel_feed((opener or _default_get)(
-        FEED_URL.format(channel_id=channel_id)))
+    fetch = opener or (lambda url: _default_get(url, timeout=net.time_left(deadline, 10)))
+    return parse_channel_feed(fetch(FEED_URL.format(channel_id=channel_id)))
 
 
 def subscriptions(channels, fetch=channel_feed):
@@ -860,10 +875,10 @@ def related(video_id, hl='en', gl='US', opener=None):
     return [item for item in items if item['id'] != video_id]
 
 
-def channel_metadata(channel_id, hl='en', gl='US', opener=None):
-    """Return the channel's name and largest avatar."""
+def channel_metadata(channel_id, hl='en', gl='US', opener=None, deadline=None):
+    """Return the channel's name and largest avatar; the request ends by deadline."""
     data = innertube_post('browse', LISTING_CLIENT, {'browseId': channel_id},
-                          hl=hl, gl=gl, opener=opener)
+                          hl=hl, gl=gl, opener=opener, timeout=net.time_left(deadline, 15))
     metadata = (data.get('metadata') or {}).get('channelMetadataRenderer') or {}
     if not metadata.get('title'):
         raise InnertubeError('No metadata for channel %s' % channel_id)

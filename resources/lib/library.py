@@ -42,6 +42,11 @@ _MATCH = {'searches': lambda key: key.casefold()}
 
 CONTINUE_MIN_SECONDS = 30
 WATCHED_FRACTION = 0.9
+# Playback progress appends to history.log; past this size the log merges
+# into history.json. Each save reads the log, and each merge rewrites up to
+# 150 KB of history.json: about 30 saves (15 minutes of playback) per merge
+# keep the sum of both costs near the lowest point.
+HISTORY_LOG_LIMIT = 8 * 1024
 
 
 def write_text(path, text):
@@ -82,35 +87,95 @@ def _locked(directory):
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+def _identity(stat):
+    """A file version: a replaced or appended file gets a new identity."""
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 class Store(object):
-    """Local lists; every change reads and writes the list under one lock."""
+    """Local lists; every change reads and writes the list under one lock.
+
+    A list file is parsed once per file version, so repeated listings in the
+    reused plugin interpreter and the service read unchanged lists from memory.
+    Playback progress appends to history.log instead of a rewrite of
+    history.json; a logged entry updates and moves up an entry that
+    history.json has, and never adds one.
+    """
 
     def __init__(self, directory):
         self.directory = directory
+        self._parsed = {}
 
     def _path(self, name):
         if name not in LIMITS:
             raise ValueError('Unknown list: %s' % name)
         return os.path.join(self.directory, name + '.json')
 
-    def load(self, name):
-        path = self._path(name)
+    def _log_path(self):
+        return os.path.join(self.directory, 'history.log')
+
+    def _read(self, path):
+        """Return (file version, valid entries); callers must not change the entries."""
         try:
             with open(path, encoding='utf-8') as handle:
+                identity = _identity(os.fstat(handle.fileno()))
+                cached = self._parsed.get(path)
+                if cached is not None and cached[0] == identity:
+                    return cached
                 entries = json.load(handle)
             if not isinstance(entries, list):
                 raise ValueError('not a list')
         except FileNotFoundError:
-            return []
+            self._parsed.pop(path, None)
+            return None, []
         except ValueError:
             # Keep an unreadable file for inspection instead of overwriting it.
+            self._parsed.pop(path, None)
             os.replace(path, path + '.bad')
-            return []
-        return [entry for entry in entries
-                if isinstance(entry, dict) and isinstance(entry.get('id'), str)]
+            return None, []
+        entries = [entry for entry in entries
+                   if isinstance(entry, dict) and isinstance(entry.get('id'), str)]
+        self._parsed[path] = (identity, entries)
+        return identity, entries
+
+    def _read_history(self):
+        base_identity, base = self._read(self._path('history'))
+        path = self._log_path()
+        try:
+            with open(path, encoding='utf-8') as handle:
+                identity = (base_identity, _identity(os.fstat(handle.fileno())))
+                cached = self._parsed.get(path)
+                if cached is not None and cached[0] == identity:
+                    return cached[1]
+                lines = handle.read().splitlines()
+        except FileNotFoundError:
+            return base
+        # The newest entry comes last in this map and first in the history.
+        latest = dict((entry['id'], entry) for entry in reversed(base))
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue  # an empty line or a write cut by a power loss
+            if isinstance(entry, dict) and entry.get('id') in latest:
+                del latest[entry['id']]
+                latest[entry['id']] = entry
+        entries = list(reversed(latest.values()))
+        self._parsed[path] = (identity, entries)
+        return entries
+
+    def load(self, name):
+        entries = self._read_history() if name == 'history' else self._read(self._path(name))[1]
+        return [dict(entry) for entry in entries]
 
     def _save(self, name, entries):
         _write_json(self._path(name), entries[:LIMITS[name]])
+        if name == 'history':
+            # history.json now holds every logged change.
+            try:
+                os.remove(self._log_path())
+            except FileNotFoundError:
+                pass
 
     def add(self, name, entry):
         match = _MATCH.get(name, lambda key: key)
@@ -149,7 +214,7 @@ class Store(object):
         video that the user removed from the history stays removed.
         """
         with _locked(self.directory):
-            entries = self.load('history')
+            entries = self._read_history()
             previous = next((entry for entry in entries if entry['id'] == item['id']), None)
             if previous is None and not create:
                 return
@@ -160,6 +225,16 @@ class Store(object):
                 total = entry.get('total') or entry.get('duration') or 0
             entry.update(position=max(0, int(position)), total=max(0, int(total)),
                          watched_at=int(time.time() if now is None else now))
+            path = self._log_path()
+            try:
+                logged = os.path.getsize(path)
+            except FileNotFoundError:
+                logged = 0
+            if previous is not None and logged < HISTORY_LOG_LIMIT:
+                # Each record starts on a new line, after any line a power loss cut.
+                with open(path, 'a', encoding='utf-8') as handle:
+                    handle.write('\n' + json.dumps(entry, ensure_ascii=False))
+                return
             self._save('history', [entry] + [old for old in entries if old['id'] != item['id']])
 
     def migrate_follows(self, read_legacy):
@@ -258,6 +333,8 @@ _CACHE_SCHEMA = (
 )
 _CACHE_INDEX = 'CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache (expires_at)'
 _BATCH_SIZE = 500
+# Queued background work that the service has not done in a day is dropped.
+JOB_TTL = 86400
 
 
 def _is_corrupt_db(exc):
@@ -316,7 +393,9 @@ class Cache(object):
                 pass
             self._local.conn = None
         os.makedirs(self.directory, exist_ok=True)
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        # Each thread uses a separate connection; close() may run on another
+        # thread after that thread ended, for example the service's refresh thread.
+        conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
         try:
             conn.execute('PRAGMA journal_mode=WAL')
             conn.execute('PRAGMA synchronous=NORMAL')
@@ -372,8 +451,8 @@ class Cache(object):
             except Exception:
                 pass
 
-    def get_many(self, keys, now=None):
-        """Return {key: value} for every unexpired key in one batch lookup."""
+    def stored(self, keys, now=None):
+        """Return {key: (value, stored_at)} for every unexpired key in one batch lookup."""
         unique = list(dict.fromkeys(keys or ()))
         if not unique or not os.path.exists(self.db_path):
             return {}
@@ -385,13 +464,13 @@ class Cache(object):
                 chunk = unique[start:start + _BATCH_SIZE]
                 placeholders = ','.join('?' for _ in chunk)
                 rows = conn.execute(
-                    'SELECT key, value FROM cache WHERE key IN (%s) AND expires_at >= ?'
+                    'SELECT key, value, stored_at FROM cache WHERE key IN (%s) AND expires_at >= ?'
                     % placeholders,
                     chunk + [actual_now],
                 ).fetchall()
-                for key, raw in rows:
+                for key, raw, stored_at in rows:
                     try:
-                        found[key] = json.loads(raw)
+                        found[key] = (json.loads(raw), stored_at)
                     except (ValueError, TypeError):
                         continue
         except sqlite3.DatabaseError as exc:
@@ -401,6 +480,36 @@ class Cache(object):
         except (OSError, sqlite3.Error):
             return {}
         return found
+
+    def get_many(self, keys, now=None):
+        """Return {key: value} for every unexpired key in one batch lookup."""
+        return {key: value for key, (value, _) in self.stored(keys, now=now).items()}
+
+    def enqueue(self, prefix, ids, ttl=JOB_TTL):
+        """Queue work for the background service: one key prefix + ID per ID."""
+        self.set_many({prefix + item_id: None for item_id in ids}, ttl)
+
+    def take(self, prefix, limit, now=None):
+        """Remove and return up to limit queued IDs under prefix, oldest first."""
+        if not os.path.exists(self.db_path):
+            return []
+        actual_now = time.time() if now is None else now
+        # Every key with the prefix sorts between the prefix and this bound.
+        bound = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        try:
+            conn = self._connect()
+            with conn:
+                rows = conn.execute(
+                    'SELECT key FROM cache WHERE key >= ? AND key < ? AND expires_at >= ? '
+                    'ORDER BY stored_at LIMIT ?', (prefix, bound, actual_now, limit)).fetchall()
+                conn.executemany('DELETE FROM cache WHERE key = ?', rows)
+        except sqlite3.DatabaseError as exc:
+            if _is_corrupt_db(exc):
+                self._reset_corrupt()
+            return []
+        except (OSError, sqlite3.Error):
+            return []
+        return [key[len(prefix):] for key, in rows]
 
     def set_many(self, entries, ttl, now=None):
         """Store every (key, value) pair in one transaction."""

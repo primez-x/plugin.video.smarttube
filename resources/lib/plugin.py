@@ -1,11 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-    SmartTube for Kodi - plugin entry point.
+    SmartTube for Kodi - plugin calls.
 
     Browsing, search and playback with no API key and no sign-in.
     See innertube.py for the network layer, library.py for the local
-    subscriptions, history and saved lists, and routes.py for the
+    subscriptions, history and saved lists, refresh.py for the lists that
+    the service keeps fresh, and routes.py for the
     plugin.video.youtube-compatible URL shapes.
+
+    default.py runs main() for each call. Kodi reuses the interpreter, so this
+    module loads once per interpreter: module-level state must not depend on a
+    call. main() reads the arguments and the add-on settings on each call, and
+    no thread of a call outlives main(), so Kodi can reuse the interpreter.
 
     SPDX-License-Identifier: GPL-2.0-only
 """
@@ -37,25 +43,22 @@ import dash  # noqa: E402
 import extras  # noqa: E402
 import innertube  # noqa: E402
 import library  # noqa: E402
+import refresh  # noqa: E402
 import routes  # noqa: E402
 
 CHANNEL_VIDEOS_PARAMS = 'EgZ2aWRlb3M%3D'
 STORE = library.Store(PROFILE)
 CACHE = library.Cache(os.path.join(PROFILE, 'cache'))
 PAGE_SIZE = 60
-FEED_TTL = 15 * 60
-LIVE_TTL = 5 * 60
 RELATED_TTL = 6 * 3600
 CHART_TTL = 6 * 3600
-CHANNEL_TTL = 7 * 86400
-DEARROW_TTL = 86400
 EXPLORE_TTL = 20 * 60
 TRENDING_TTL = 20 * 60
 LISTING_TTL = 5 * 60
 RYD_TTL = 6 * 3600
-CHANNEL_BACKFILL_LIMIT = 12
-# Batches fetched after the channel list is shown (about 240 channels).
-CHANNEL_BACKFILL_ROUNDS = 20
+# SponsorBlock usually answers before the player request; the call waits at
+# most this long after playback starts.
+SEGMENTS_TIMEOUT = 3
 # Fields kept for saved videos, channels and playlists.
 _ITEM_FIELDS = ('type', 'id', 'title', 'author', 'thumbnail', 'duration',
                 'channel_id', 'views', 'published', 'is_live')
@@ -105,6 +108,11 @@ def _setting_bool(setting_id, default=False):
         return _addon().getSettingBool(setting_id)
     except Exception:
         return default
+
+
+def _sponsorblock_categories():
+    return extras.categories_for({setting_id: _setting_bool(setting_id, True)
+                                  for setting_id in extras.CATEGORY_SETTINGS})
 
 
 def _locale():
@@ -271,7 +279,7 @@ def _next_url(root, route, continuation):
 def _show_items(handle, base, items, next_url='', extra=None, saved=None):
     """List items; extra(item) adds section-specific context menu entries."""
     if _setting_bool('dearrow', True) and any(item.get('type') == 'video' for item in items):
-        items = extras.apply_dearrow(items, cache=CACHE, ttl=DEARROW_TTL)
+        items = extras.apply_dearrow(items, cache=CACHE)
     root = routes.base_root(base)
     saved = saved if saved is not None else _Saved()
     labels = _context_labels()
@@ -395,40 +403,59 @@ def _playback(video_id, language=None, region=None, prefer_live=False):
     return best or ('', '') + shown
 
 
-def _resolve_play(handle, video_id, history=False, prefer_live=False):
-    want_dislikes = _setting_bool('dislikes', False)
+def _resolve_play(handle, video_id, history=False, prefer_live=False, playback=None):
+    """Resolve video_id for Kodi; playback is a _playback result that a caller already has.
+
+    Dislike counts and SponsorBlock segments load next to the player request.
+    Their requests end by their timeouts, and this call returns only after
+    both requests end, so no thread outlives the plugin call.
+    """
+    started = time.monotonic()
+    tasks = {}
     votes = None
-    votes_pool = None
-    votes_future = None
-    votes_started = 0.0
-    if want_dislikes:
+    if _setting_bool('dislikes', False):
         cached = CACHE.get_many(['ryd:' + video_id])
         if ('ryd:' + video_id) in cached:
             votes = cached['ryd:' + video_id]
         else:
-            votes_started = time.monotonic()
-            votes_pool = ThreadPoolExecutor(max_workers=1)
-            votes_future = votes_pool.submit(extras.fetch_votes, video_id)
+            tasks['votes'] = lambda: extras.fetch_votes(video_id, timeout=extras.RYD_TIMEOUT)
+    # The service skips segments only for videos that are not live.
+    categories = [] if prefer_live else _sponsorblock_categories()
+    segments_key = extras.sb_cache_key(video_id, categories) if categories else ''
+    if segments_key and segments_key not in CACHE.get_many([segments_key]):
+        tasks['segments'] = lambda: extras.fetch_segments(
+            video_id, categories, timeout=SEGMENTS_TIMEOUT)
+    pool = ThreadPoolExecutor(max_workers=len(tasks)) if tasks else None
+    futures = {name: pool.submit(task) for name, task in tasks.items()}
     try:
-        url, kind, info, client_name = _playback(video_id, prefer_live=prefer_live)
-        if not url:
-            reason = (info or {}).get('reason') or 'No playable streams'
-            _notify(reason)
-            xbmcplugin.setResolvedUrl(
-                handle, False, xbmcgui.ListItem(path=''))
-            return
-        if votes_future is not None:
-            remaining = max(0.0, extras.RYD_TIMEOUT - (time.monotonic() - votes_started))
-            try:
-                votes = votes_future.result(timeout=remaining)
-            except Exception:
-                votes = None
-            else:
-                if votes is not None:
-                    CACHE.set('ryd:' + video_id, votes, RYD_TTL)
+        _resolve(handle, video_id, history, prefer_live, playback, votes,
+                 futures.get('votes'), started)
     finally:
-        if votes_pool is not None:
-            votes_pool.shutdown(wait=False)
+        if pool is not None:
+            pool.shutdown(wait=True)
+    segments = futures.get('segments')
+    if segments is not None and segments.exception() is None:
+        # The service reads the segments from the cache when playback starts.
+        CACHE.set(segments_key, segments.result(), extras.SPONSORBLOCK_TTL)
+
+
+def _resolve(handle, video_id, history, prefer_live, playback, votes, votes_future, started):
+    url, kind, info, client_name = playback or _playback(video_id, prefer_live=prefer_live)
+    if not url:
+        reason = (info or {}).get('reason') or 'No playable streams'
+        _notify(reason)
+        xbmcplugin.setResolvedUrl(
+            handle, False, xbmcgui.ListItem(path=''))
+        return
+    if votes_future is not None:
+        remaining = max(0.0, extras.RYD_TIMEOUT - (time.monotonic() - started))
+        try:
+            votes = votes_future.result(timeout=remaining)
+        except Exception:
+            votes = None
+        else:
+            if votes is not None:
+                CACHE.set('ryd:' + video_id, votes, RYD_TTL)
     _log('Playing %s via %s (%s)' % (video_id, client_name, kind))
     # The service skips SponsorBlock segments and records the watch history
     # only while Kodi plays this stream.
@@ -473,6 +500,13 @@ def _resolve_play(handle, video_id, history=False, prefer_live=False):
 def _play_channel_live(handle, channel_id, language=None, region=None):
     if language is None or region is None:
         language, region = _locale()
+    # Live now stored the stream of the channel; play the stream while the stream is live.
+    listed = CACHE.get_many(['live:' + channel_id]).get('live:' + channel_id)
+    if listed and listed.get('id'):
+        playback = _playback(listed['id'], language, region, prefer_live=True)
+        if playback[0] and (playback[2] or {}).get('is_live'):
+            _resolve_play(handle, listed['id'], prefer_live=True, playback=playback)
+            return
     try:
         live = innertube.channel_live(channel_id, hl=language, gl=region)
     except (innertube.InnertubeError, OSError, ValueError):
@@ -506,30 +540,31 @@ def _trailer(handle, base, route, language=None, region=None):
         xbmcplugin.setResolvedUrl(handle, False, xbmcgui.ListItem(path=''))
 
 
-def _followed_ids():
-    return [entry['id'] for entry in STORE.load('follows')]
-
-
 def _live_now(handle, base, route, language=None, region=None):
+    """List the current streams; the service refreshes the cached answers."""
     if language is None or region is None:
         language, region = _locale()
     follows = STORE.load('follows')
-    channels = innertube.channel_ids(
-        [entry['id'] for entry in follows] + innertube.channel_ids(route.channel_ids))
+    supplied = innertube.channel_ids(route.channel_ids)
+    channels = innertube.channel_ids([entry['id'] for entry in follows] + supplied)
+    refresh.mark_used(CACHE, refresh.USED_LIVE, supplied or None)
     cached = CACHE.get_many(['live:' + cid for cid in channels])
     missing = [cid for cid in channels if ('live:' + cid) not in cached]
     fetched_items = []
     failures = []
     if missing:
+        deadline = time.monotonic() + refresh.LIVE_DEADLINE
         fetched_items, failures = innertube.live_now(
             missing,
-            lookup=lambda cid: innertube.channel_live(cid, hl=language, gl=region))
+            lookup=lambda cid: innertube.channel_live(
+                cid, hl=language, gl=region, deadline=deadline),
+            deadline=deadline)
         live_by_channel = {item['channel_id']: item for item in fetched_items}
         failed_set = set(failures)
         to_cache = {'live:' + cid: live_by_channel.get(cid)
                     for cid in missing if cid not in failed_set}
         if to_cache:
-            CACHE.set_many(to_cache, LIVE_TTL)
+            CACHE.set_many(to_cache, refresh.LIVE_KEEP)
     items = [cached['live:' + cid] for cid in channels
              if ('live:' + cid) in cached and cached['live:' + cid]]
     items.extend(fetched_items)
@@ -551,31 +586,11 @@ def _subscriptions(handle, base, route):
     if not channels:
         _show_page(handle, base, [], route, saved=_Saved(follows=follows))
         return
-    subs_key = 'subs:' + hashlib.sha1(','.join(channels).encode('utf-8')).hexdigest()
-    cached_subs = CACHE.get_many([subs_key])
-    if subs_key in cached_subs:
-        _show_page(handle, base, cached_subs[subs_key], route, saved=_Saved(follows=follows))
-        return
-    cached_feeds = CACHE.get_many(['feed:' + cid for cid in channels])
-    missing = [cid for cid in channels if ('feed:' + cid) not in cached_feeds]
-    fetched, failures = innertube._parallel(innertube.channel_feed, missing)
-    if fetched:
-        CACHE.set_many({'feed:' + cid: uploads for cid, uploads in fetched.items()}, FEED_TTL)
-    if failures:
-        _log('Feeds failed for %s' % ', '.join(failures), xbmc.LOGWARNING)
-    if failures and len(failures) == len(channels):
+    items = refresh.subscriptions(CACHE, channels, time.monotonic() + refresh.FEED_DEADLINE)
+    if items is None:
         _notify(_addon().getLocalizedString(32084))
         _finish_listing(handle, False)
         return
-    items = []
-    for cid in channels:
-        uploads = fetched.get(cid) if cid in fetched else cached_feeds.get('feed:' + cid)
-        if uploads:
-            items.extend(uploads)
-    items.sort(key=lambda item: item['id'])
-    items.sort(key=lambda item: item.get('date', ''), reverse=True)
-    if not failures:
-        CACHE.set(subs_key, items, FEED_TTL)
     _show_page(handle, base, items, route, saved=_Saved(follows=follows))
 
 
@@ -589,46 +604,13 @@ def _history_context(base):
         root, 'remove', 'history', item)), clear]
 
 
-def _backfill_channels(follows, limit, tried, language=None, region=None):
-    """Fetch the missing title or thumbnail of up to limit followed channels.
-
-    Return (follows, more). tried holds the channels that an earlier call
-    fetched, so a channel that fails is not fetched again. more is true when
-    this call used the whole limit and so more channels may need a fetch.
-    """
-    missing = [entry['id'] for entry in follows
-               if (not entry.get('title') or not entry.get('thumbnail'))
-               and entry['id'] not in tried]
-    if not missing:
-        return follows, False
-    cached = CACHE.get_many(['channel:' + cid for cid in missing])
-    found = {cid: cached['channel:' + cid]
-             for cid in missing if ('channel:' + cid) in cached}
-    uncached = [cid for cid in missing if cid not in found][:limit]
-    tried.update(uncached)
-    if uncached:
-        if language is None or region is None:
-            language, region = _locale()
-        fetched, _ = innertube._parallel(
-            lambda cid: innertube.channel_metadata(cid, hl=language, gl=region),
-            uncached)
-        if fetched:
-            CACHE.set_many(
-                {'channel:' + cid: meta for cid, meta in fetched.items()}, CHANNEL_TTL)
-            found.update(fetched)
-    if found:
-        STORE.update('follows', found)
-        follows = [dict(entry, **found[entry['id']])
-                   if entry['id'] in found else entry
-                   for entry in follows]
-    return follows, len(uncached) == limit
-
-
 def _channels(handle, base, language=None, region=None):
-    # The first batch comes before the list; the rest follows after the list is shown.
-    tried = set()
-    follows, more = _backfill_channels(
-        STORE.load('follows'), CHANNEL_BACKFILL_LIMIT, tried, language, region)
+    # One batch fills in before the list; the service fills in the rest while nothing plays.
+    if language is None or region is None:
+        language, region = _locale()
+    follows, _ = refresh.backfill_channels(
+        STORE, CACHE, STORE.load('follows'), refresh.CHANNEL_BATCH, language, region,
+        time.monotonic() + refresh.CHANNEL_DEADLINE)
     root = routes.base_root(base)
     entries = [_make_folder(routes.build_url(root, 'import_subscriptions'),
                             _addon().getLocalizedString(32081), 'DefaultAddSource.png')]
@@ -639,12 +621,6 @@ def _channels(handle, base, language=None, region=None):
     entries.extend(_make_item(root, channel, saved, labels) for channel in channels)
     _add_entries(handle, entries)
     _finish_listing(handle)
-    monitor = xbmc.Monitor()
-    for _ in range(CHANNEL_BACKFILL_ROUNDS):
-        if not more or monitor.abortRequested():
-            break
-        follows, more = _backfill_channels(
-            follows, CHANNEL_BACKFILL_LIMIT, tried, language, region)
 
 
 def _search_menu(handle, base):
@@ -862,7 +838,3 @@ def main(argv=None):
         elif handle >= 0 and not (route and route.action in (
                 'manage', 'import_subscriptions', 'search_prompt')):
             _finish_listing(handle, succeeded=False)
-
-
-if __name__ == '__main__':
-    main()

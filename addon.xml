@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.video.smarttube" name="SmartTube" version="0.5.5" provider-name="primez-x">
+<addon id="plugin.video.smarttube" name="SmartTube" version="0.5.6" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
     </requires>
-    <extension point="xbmc.python.pluginsource" library="resources/lib/plugin.py">
+    <extension point="xbmc.python.pluginsource" library="resources/lib/default.py">
         <provides>video</provides>
     </extension>
     <extension point="xbmc.service" library="resources/lib/service.py"/>
@@ -18,7 +18,15 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.5.5
+        <news>v0.5.6
+- Subscriptions and Live now open at once from the last saved list. The background service updates both lists while no video plays. When the feed of a channel fails, Subscriptions keeps the last videos of that channel.
+- A click on a live stream in Live now starts the stream without a new channel check.
+- Faster clicks: SmartTube no longer keeps working after a list is shown, so Kodi reuses the running add-on for the next click. Missing channel pictures and names, and DeArrow titles that did not arrive in time, now load in the background service.
+- DeArrow titles for a full page of new videos arrive in time more often.
+- SponsorBlock segments load together with the video, so the first skip is ready when playback starts.
+- Saving the resume position during playback writes much less data.
+
+v0.5.5
 - Lists no longer stay empty after one failed YouTube answer: Trending, Search, Explore, Related, Channels and Playlists try again on the next visit.
 - The channel list now loads missing channel pictures and names in the background after the list is shown, until all channels are done.
 - The background service saves the resume position every 30 seconds again, and removes old DASH files left by version 0.5.3.

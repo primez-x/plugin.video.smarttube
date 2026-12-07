@@ -22,8 +22,15 @@ import urllib.parse
 import zlib
 
 
-_POOL_SIZE = 12
-_IDLE_TIMEOUT = 60.0
+# One idle socket per host for each concurrent DeArrow worker.
+_POOL_SIZE = 16
+# Close an idle socket before a server does. YouTube's front ends keep an idle
+# client connection for 610 s; a server that closes sooner (nginx: 75 s) sends
+# a FIN, and the stale-socket retry below sends the request again on a new
+# connection. 300 s covers the clicks of one browse session and the 5-minute
+# Live now refresh, and stays far below the NAT idle limit of RFC 5382 (124 min),
+# so a silently dropped mapping does not hang a request.
+_IDLE_TIMEOUT = 300.0
 _MAX_REDIRECTS = 5
 _REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 _SAFE_METHODS = frozenset(('GET', 'HEAD', 'OPTIONS'))
@@ -169,6 +176,20 @@ def _send_once(method, scheme, host, port, target, data, headers, timeout, idemp
         except (EOFError, zlib.error) as exc:
             raise urllib.error.URLError(exc)
         return status, reason, resp_headers, body
+
+
+def time_left(deadline, limit):
+    """Return the request timeout: limit seconds, cut to the time left before deadline.
+
+    deadline is a time.monotonic() value or None. A passed deadline raises
+    TimeoutError, so no request starts after the deadline.
+    """
+    if deadline is None:
+        return limit
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError('The deadline passed')
+    return min(limit, left)
 
 
 def request(method, url, data=None, headers=None, timeout=15, idempotent=False):

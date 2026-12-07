@@ -126,5 +126,24 @@ class NetPoolTests(unittest.TestCase):
         self.assertEqual(302, loop.exception.code)
 
 
+    def test_a_connection_idle_for_minutes_is_reused(self):
+        # 0995d75 dropped idle sockets after 60 s, so most clicks paid a new TLS handshake.
+        from unittest.mock import patch
+        import time
+        self.assertEqual(b'plain ok', net.request('GET', self.url('/plain'), timeout=5))
+        later = time.monotonic() + 240
+        with patch.object(net.time, 'monotonic', return_value=later):
+            self.assertEqual(b'plain ok', net.request('GET', self.url('/plain'), timeout=5))
+        self.assertEqual(self.client_ports[0], self.client_ports[1])
+        # A server that closed the idle socket meanwhile costs one transparent retry.
+        self.drop_next_keepalive = True
+        with patch.object(net.time, 'monotonic', return_value=later + 240):
+            self.assertEqual(b'plain ok', net.request('GET', self.url('/plain'), timeout=5))
+
+    def test_the_pool_keeps_a_socket_for_every_dearrow_worker(self):
+        import extras
+        self.assertGreaterEqual(net._POOL_SIZE, extras.DEARROW_WORKERS)
+
+
 if __name__ == '__main__':
     unittest.main()

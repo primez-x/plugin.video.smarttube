@@ -4,8 +4,10 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
+import urllib.error
 from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).parents[1]
@@ -618,8 +620,10 @@ class PluginTests(unittest.TestCase):
             self.run_route('trending/')
         self.assertEqual(2, trend.call_count)
 
-    def test_channels_backfill_finishes_after_the_listing_is_shown(self):
-        total = self.plugin.CHANNEL_BACKFILL_LIMIT * 2 + 5
+    def test_the_channel_list_does_no_work_after_the_listing_is_shown(self):
+        # 0995d75 kept fetching up to 20 rounds of 12 channels after endOfDirectory,
+        # which kept the invoker busy, so the next click started a cold interpreter.
+        total = 12 * 2 + 5
         follows = [{'id': 'UC' + str(n).zfill(22), 'title': '', 'thumbnail': ''}
                    for n in range(total)]
         self.plugin.STORE.import_follows(follows)
@@ -628,42 +632,174 @@ class PluginTests(unittest.TestCase):
         shown_at = []
         self.kodi.endOfDirectory.side_effect = lambda *a, **kw: shown_at.append(len(calls))
 
-        def fetch_meta(cid, hl='en', gl='US'):
+        def fetch_meta(cid, hl='en', gl='US', deadline=None):
             calls.append(cid)
             return {'id': cid, 'title': cid, 'thumbnail': 'https://example.test/' + cid}
 
         with patch.object(innertube, 'channel_metadata', side_effect=fetch_meta):
             self.run_route('channels/')
-        self.assertEqual([self.plugin.CHANNEL_BACKFILL_LIMIT], shown_at)
-        self.assertEqual(total, len(calls))
-        self.assertTrue(all(entry['thumbnail'] for entry in self.plugin.STORE.load('follows')))
+        self.assertEqual([len(calls)], shown_at, 'no fetch after the list is shown')
+        self.assertEqual(12, len(calls))
+        # The service fills the rest; the next visit shows what the first batch found.
+        stored = self.plugin.STORE.load('follows')
+        self.assertEqual(12, sum(1 for entry in stored if entry['thumbnail']))
 
-    def test_channels_backfill_stops_on_abort_and_skips_failed_channels(self):
-        limit = self.plugin.CHANNEL_BACKFILL_LIMIT
-        follows = [{'id': 'UC' + str(n).zfill(22), 'title': '', 'thumbnail': ''}
-                   for n in range(limit * 3)]
-        self.plugin.STORE.import_follows(follows)
-        monitor = self.xbmc.Monitor.return_value
-        calls = []
+    def test_no_thread_outlives_main(self):
+        # Kodi reuses the interpreter only after every Python thread of a call ends.
+        import threading
+        self.addon.getSettingBool.side_effect = lambda key: key in ('dearrow', 'dislikes')
 
-        def fetch_meta(cid, hl='en', gl='US'):
-            calls.append(cid)
-            if len(calls) <= limit:
-                raise OSError('gone')
-            return {'id': cid, 'title': cid, 'thumbnail': 'https://example.test/' + cid}
+        def unanswered(url, timeout=10):
+            threading.Event().wait(timeout)
+            raise TimeoutError('timed out')
 
-        monitor.abortRequested.return_value = False
-        with patch.object(innertube, 'channel_metadata', side_effect=fetch_meta):
-            self.run_route('channels/')
-        self.assertEqual(limit * 3, len(set(calls)))
+        rows = [{'type': 'video', 'id': 'v%02d' % n, 'title': str(n)} for n in range(3)]
+        before = set(threading.enumerate())
+        with patch.object(self.plugin.extras, '_default_get', side_effect=unanswered), \
+                patch.object(innertube, 'explore', return_value=(rows, '')), \
+                patch.object(innertube, '_default_opener',
+                             return_value=json.dumps(player_response()).encode()):
+            self.run_route('explore/news/')
+            self.assertEqual(set(), set(threading.enumerate()) - before, 'DeArrow')
+            self.run_route('play/', 'video_id=abc')
+            self.assertEqual(set(), set(threading.enumerate()) - before, 'dislikes')
+        self.assertEqual((7, True), self.kodi.setResolvedUrl.call_args.args[:2])
+        # The unanswered DeArrow lookups go to the service instead of a late thread.
+        self.assertEqual(['v00', 'v01', 'v02'],
+                         sorted(self.plugin.CACHE.take(self.plugin.refresh.DEARROW_JOBS, 10)))
 
-        calls.clear()
-        self.plugin.STORE.import_follows(
-            [{'id': 'UD' + str(n).zfill(22), 'title': '', 'thumbnail': ''} for n in range(limit * 3)])
-        monitor.abortRequested.return_value = True
-        with patch.object(innertube, 'channel_metadata', side_effect=fetch_meta):
-            self.run_route('channels/')
-        self.assertEqual(limit, len(calls))
+    def test_a_subscription_fanout_ends_at_the_page_deadline(self):
+        import threading
+        channels = [{'id': 'UC' + str(n).zfill(22), 'title': str(n)} for n in range(30)]
+        self.plugin.STORE.import_follows(channels)
+        timeouts = []
+
+        def unanswered(url, timeout=10):
+            timeouts.append(timeout)
+            threading.Event().wait(timeout)
+            raise TimeoutError('timed out')
+
+        before = set(threading.enumerate())
+        start = time.monotonic()
+        with patch.object(innertube, '_default_get', side_effect=unanswered), \
+                patch.object(self.plugin.refresh, 'FEED_DEADLINE', 0.3):
+            self.run_route('subscriptions/')
+        self.assertLess(time.monotonic() - start, 1.5)
+        self.assertLessEqual(max(timeouts), 0.3)
+        self.assertEqual(set(), set(threading.enumerate()) - before)
+        self.kodi.endOfDirectory.assert_called_once_with(7, succeeded=False)
+
+    def _two_channel_feeds(self):
+        """Follow CHANNEL and OTHER; return a feed server: CHANNEL has two uploads, OTHER none."""
+        self.plugin.STORE.import_follows([{'id': CHANNEL, 'title': 'A'}, {'id': OTHER, 'title': 'B'}])
+        uploads = feed(CHANNEL, [
+            ('old00000001', 'Old', 'watch?v=old00000001', '2026-10-01T00:00:00+00:00'),
+            ('new00000001', 'New', 'watch?v=new00000001', '2026-10-29T00:00:00+00:00')])
+        return lambda url, timeout=10: uploads if CHANNEL in url else feed(OTHER, [])
+
+    def test_subscriptions_show_the_last_list_at_once_after_the_feeds_age(self):
+        with patch.object(innertube, '_default_get', side_effect=self._two_channel_feeds()):
+            self.run_route('subscriptions/')
+        self.kodi.reset_mock()
+        later = time.time() + 3600
+        with patch.object(time, 'time', return_value=later), \
+                patch.object(innertube, '_default_get', side_effect=AssertionError('network')):
+            self.run_route('subscriptions/')
+        self.assertEqual(['new00000001', 'old00000001'],
+                         [url.rpartition('video_id=')[2].partition('&')[0]
+                          for _, url, _, _ in self.listed()])
+        self.kodi.endOfDirectory.assert_called_once_with(7)
+
+    def test_a_missing_channel_feed_is_not_fetched_on_every_visit(self):
+        server = self._two_channel_feeds()
+
+        def get(url, timeout=10):
+            if OTHER in url:
+                raise urllib.error.HTTPError(url, 404, 'Not Found', {}, None)
+            return server(url)
+
+        with patch.object(innertube, '_default_get', side_effect=get) as fetched:
+            self.run_route('subscriptions/')
+            self.run_route('subscriptions/')
+        self.assertEqual(2, fetched.call_count)
+        self.assertEqual(4, len(self.listed()))
+
+    def test_a_failed_feed_shows_its_last_uploads(self):
+        with patch.object(innertube, '_default_get', side_effect=self._two_channel_feeds()):
+            self.run_route('subscriptions/')
+        # An hour later a new channel is followed and YouTube fails for every feed.
+        third = 'UC' + 'c' * 22
+        self.plugin.STORE.import_follows([{'id': third, 'title': 'C'}])
+        self.kodi.reset_mock()
+        with patch.object(time, 'time', return_value=time.time() + 3600), \
+                patch.object(innertube, '_default_get',
+                             side_effect=urllib.error.HTTPError('u', 503, 'Down', {}, None)):
+            self.run_route('subscriptions/')
+        self.assertIn('plugin://plugin.video.smarttube/play/?video_id=new00000001&history=1',
+                      [url for _, url, _, _ in self.listed()])
+        self.kodi.endOfDirectory.assert_called_once_with(7)
+
+    def test_live_now_lists_recent_rows_without_probing(self):
+        with self.replay('live'):
+            self.run_route('live_now')
+        self.kodi.reset_mock()
+        with patch.object(time, 'time', return_value=time.time() + 10 * 60), \
+                patch.object(innertube, '_default_opener', side_effect=AssertionError('network')):
+            self.run_route('live_now')
+        self.assertEqual(['plugin://plugin.video.smarttube/play/?channel_id=' + CHANNEL + '&live=1'],
+                         [url for _, url, _, _ in self.listed()])
+        self.kodi.endOfDirectory.assert_called_once_with(7)
+
+    def _live_transport(self, live_ids, requests):
+        listing = (ROOT / 'tests/fixtures/live.json').read_bytes()
+
+        def transport(url, data, headers, timeout):
+            body = json.loads(data)
+            requests.append(('player', body['videoId']) if '/player?' in url else ('browse', ''))
+            if '/player?' not in url:
+                return listing
+            playback = player_response()
+            live = body['videoId'] in live_ids
+            playback['videoDetails'].update(isLiveContent=True, isLive=live)
+            playback['streamingData']['hlsManifestUrl'] = 'https://example.test/%s.m3u8' % body['videoId']
+            return json.dumps(playback).encode()
+        return transport
+
+    def test_a_listed_live_stream_plays_without_a_channel_lookup(self):
+        with self.replay('live'):
+            self.run_route('live_now')
+        requests = []
+        with patch.object(innertube, '_default_opener',
+                          side_effect=self._live_transport({'livevideo01'}, requests)):
+            self.run_route('play/', 'channel_id=' + CHANNEL + '&live=1')
+        self.assertEqual([('player', 'livevideo01')], requests)
+        self.assertEqual((7, True), self.kodi.setResolvedUrl.call_args.args[:2])
+
+    def test_an_ended_listed_stream_falls_back_to_the_channel_lookup(self):
+        self.plugin.CACHE.set('live:' + CHANNEL, {'type': 'video', 'id': 'ended000001',
+                                                  'channel_id': CHANNEL, 'is_live': True}, 3600)
+        requests = []
+        with patch.object(innertube, '_default_opener',
+                          side_effect=self._live_transport({'livevideo01'}, requests)):
+            self.run_route('play/', 'channel_id=' + CHANNEL + '&live=1')
+        self.assertEqual(('player', 'ended000001'), requests[0])
+        self.assertIn(('browse', ''), requests)
+        self.assertEqual(('player', 'livevideo01'), requests[-1])
+        self.assertEqual('https://example.test/livevideo01.m3u8',
+                         self.gui.ListItem.call_args.kwargs.get('path'))
+
+    def test_the_resolver_stores_sponsorblock_segments_for_the_service(self):
+        import extras
+        self.addon.getSettingBool.side_effect = lambda key: key.startswith('sponsorblock')
+        segments = [{'category': 'sponsor', 'start': 1.0, 'end': 9.0, 'uuid': 'x'}]
+        with patch.object(innertube, '_default_opener',
+                          return_value=json.dumps(player_response()).encode()), \
+                patch.object(extras, 'fetch_segments', return_value=segments) as fetch:
+            self.run_route('play/', 'video_id=abc')
+        categories = extras.categories_for(dict.fromkeys(extras.CATEGORY_SETTINGS, True))
+        self.assertEqual(categories, fetch.call_args.args[1])
+        key = extras.sb_cache_key('abc', categories)
+        self.assertEqual({key: segments}, self.plugin.CACHE.get_many([key]))
 
     def test_directory_items_use_offscreen_and_ryd_caches_votes(self):
         self.run_route('')
@@ -706,6 +842,60 @@ class PluginTests(unittest.TestCase):
             self.settings['region'] = 'DE'
             self.run_route('search/', 'q=a')
         self.assertEqual(['US', 'DE'], seen_gl)
+
+
+
+class EntryScriptTests(unittest.TestCase):
+    """Kodi compiles the entry script on every click; the reused interpreter keeps imports."""
+
+    def entry(self):
+        from xml.etree import ElementTree
+        root = ElementTree.parse(ROOT / 'addon.xml').getroot()
+        library = root.find("extension[@point='xbmc.python.pluginsource']").get('library')
+        return ROOT / library
+
+    def test_the_entry_script_is_a_thin_shim(self):
+        # 0995d75 ran the 868-line plugin.py itself, recompiled on every click.
+        source = self.entry().read_text(encoding='utf-8')
+        code = [line for line in source.splitlines()
+                if line.strip() and not line.lstrip().startswith('#')]
+        self.assertLessEqual(len(code), 12, source)
+
+    def test_each_click_reads_fresh_arguments_and_settings_and_imports_once(self):
+        import runpy
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        settings = {'region': 'US'}
+        addon = MagicMock()
+        addon.getAddonInfo.side_effect = lambda key: {
+            'id': 'plugin.video.smarttube', 'path': str(ROOT) + '/', 'name': 'SmartTube',
+            'icon': '', 'profile': tmp.name}.get(key, '')
+        addon.getSetting.side_effect = lambda key: settings.get(key, '')
+        addon.getSettingBool.return_value = False
+        addon.getLocalizedString.side_effect = str
+        gui = MagicMock()
+        kodi = MagicMock()
+        modules = {'xbmc': MagicMock(), 'xbmcgui': gui, 'xbmcplugin': kodi,
+                   'xbmcvfs': MagicMock(translatePath=lambda path: path),
+                   'xbmcaddon': SimpleNamespace(Addon=lambda: addon)}
+        seen = []
+
+        def fake_search(query, continuation='', hl='en', gl='US'):
+            seen.append((query, gl))
+            return [], ''
+
+        with patch.dict(sys.modules, modules), patch.object(sys, 'argv', []), \
+                patch.object(innertube, 'search', side_effect=fake_search):
+            sys.modules.pop('plugin', None)
+            for query, region in (('a', 'US'), ('b', 'DE')):
+                settings['region'] = region
+                sys.argv[:] = ['plugin://plugin.video.smarttube/search/', '3', '?q=' + query]
+                runpy.run_path(str(self.entry()), run_name='__main__')
+                if query == 'a':
+                    first = sys.modules['plugin']
+            self.assertIs(first, sys.modules['plugin'], 'the module is imported once')
+            first.CACHE.close()
+        self.assertEqual([('a', 'US'), ('b', 'DE')], seen)
 
 
 if __name__ == '__main__':

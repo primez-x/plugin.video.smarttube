@@ -168,7 +168,7 @@ class DeArrowTests(unittest.TestCase):
             {'type': 'channel', 'id': 'UC1', 'title': 'Chan'},
         ]
 
-        def fetch(video_id):
+        def fetch(video_id, timeout=None):
             if video_id == 'boom':
                 raise RuntimeError('network down')
             return 'Honest Title', 'new.jpg'
@@ -213,9 +213,9 @@ class DeArrowTests(unittest.TestCase):
             self.addCleanup(cache.close)
 
             # Page deadline cuts off slow fetches without hanging.
-            def slow(video_id):
-                time.sleep(0.4)
-                return 'Late', None
+            def slow(video_id, timeout=None):
+                time.sleep(min(0.4, timeout))  # the request ends at the timeout
+                raise TimeoutError('timed out')
 
             start = time.monotonic()
             extras.apply_dearrow(
@@ -227,7 +227,7 @@ class DeArrowTests(unittest.TestCase):
             extras.reset_dearrow_breaker()
             calls = []
 
-            def failing(video_id):
+            def failing(video_id, timeout=None):
                 calls.append(video_id)
                 raise urllib.error.HTTPError('https://x', 503, 'Down', {}, None)
 
@@ -241,7 +241,9 @@ class DeArrowTests(unittest.TestCase):
                 fetch=failing, cache=cache, workers=1, error_ttl=600)
             self.assertEqual(3, len(calls))
 
-    def test_a_late_worker_keeps_an_open_breaker_and_stores_the_real_answer(self):
+    def test_unfinished_lookups_end_at_the_deadline_and_go_to_the_service(self):
+        # 0995d75 left late worker threads running after the listing returned, which
+        # kept the Kodi invoker busy; the next click then started a cold interpreter.
         import tempfile
         import threading
         import time
@@ -249,35 +251,45 @@ class DeArrowTests(unittest.TestCase):
 
         extras.reset_dearrow_breaker()
         self.addCleanup(extras.reset_dearrow_breaker)
-        release, done = threading.Event(), threading.Event()
+        timeouts = []
 
-        def late(video_id):
-            release.wait(5)
-            try:
-                return 'Clean', 'thumb.jpg'
-            finally:
-                done.set()
+        def unanswered(video_id, timeout=5):
+            timeouts.append(timeout)
+            if video_id == 'fast':
+                return 'Clean', None
+            threading.Event().wait(timeout)
+            raise TimeoutError('timed out')
 
         with tempfile.TemporaryDirectory() as tmp:
             cache = library.Cache(tmp)
             self.addCleanup(cache.close)
-            item = {'type': 'video', 'id': 'late1', 'title': 'Orig'}
-            self.assertEqual([item], extras.apply_dearrow([item], fetch=late, cache=cache, deadline=0.05))
-            self.assertEqual([None, None], cache.get_many(['dearrow:late1'])['dearrow:late1'])
-            # DeArrow goes down while the late worker still runs.
-            for _ in range(extras._BREAKER_THRESHOLD):
-                extras._breaker_failure()
-            self.assertTrue(extras._breaker_open())
+            items = [{'type': 'video', 'id': vid, 'title': 'T'} for vid in ('fast', 'slow1', 'slow2')]
+            before = set(threading.enumerate())
+            start = time.monotonic()
+            result = extras.apply_dearrow(items, fetch=unanswered, cache=cache, deadline=0.2)
+            self.assertLess(time.monotonic() - start, 0.6)
+            self.assertEqual(set(), set(threading.enumerate()) - before)
+            self.assertTrue(all(0 < timeout <= 0.2 for timeout in timeouts))
+            self.assertEqual(['Clean', 'T', 'T'], [item['title'] for item in result])
+            self.assertEqual({'dearrow:fast': ['Clean', None]},
+                             cache.get_many(['dearrow:fast', 'dearrow:slow1', 'dearrow:slow2']))
+            self.assertEqual(['slow1', 'slow2'], sorted(cache.take('job:dearrow:', 10)))
+            self.assertFalse(extras._breaker_open(), 'one success means DeArrow answers')
 
-            release.set()
-            self.assertTrue(done.wait(5))
-            deadline = time.monotonic() + 5
-            while (cache.get_many(['dearrow:late1'])['dearrow:late1'] != ['Clean', 'thumb.jpg']
-                   and time.monotonic() < deadline):
-                time.sleep(0.01)
+    def test_sixty_new_videos_finish_within_the_page_deadline(self):
+        # Finding: 60 misses / 8 workers x 250 ms is more than the 1.5 s deadline.
+        # Here the latency and the deadline are scaled by 0.4.
+        import time
+        extras.reset_dearrow_breaker()
+        self.addCleanup(extras.reset_dearrow_breaker)
 
-            self.assertTrue(extras._breaker_open(), 'a late success must not close the breaker')
-            self.assertEqual(['Clean', 'thumb.jpg'], cache.get_many(['dearrow:late1'])['dearrow:late1'])
+        def fetch(video_id, timeout=None):
+            time.sleep(0.1)
+            return 'Clean ' + video_id, None
+
+        items = [{'type': 'video', 'id': 'v%02d' % n, 'title': 'T'} for n in range(60)]
+        result = extras.apply_dearrow(items, fetch=fetch, deadline=0.6)
+        self.assertEqual(60, sum(1 for item in result if item['title'].startswith('Clean')))
 
     def test_an_on_time_success_still_resets_the_failure_count(self):
         extras.reset_dearrow_breaker()
@@ -285,7 +297,7 @@ class DeArrowTests(unittest.TestCase):
         extras._breaker_failure()
         extras._breaker_failure()
         extras.apply_dearrow([{'type': 'video', 'id': 'ok1', 'title': 'T'}],
-                             fetch=lambda video_id: ('Clean', None))
+                             fetch=lambda video_id, timeout=None: ('Clean', None))
         extras._breaker_failure()
         self.assertFalse(extras._breaker_open())
 
@@ -303,6 +315,22 @@ class VotesTests(unittest.TestCase):
         with patch.object(extras, '_default_get', return_value=b'{"likes": 1, "dislikes": 0}') as get:
             extras.fetch_votes('abc')
         self.assertLessEqual(get.call_args.kwargs['timeout'], 2)
+
+
+class SponsorBlockKeyTests(unittest.TestCase):
+    def test_the_cache_key_ignores_category_order(self):
+        self.assertEqual(extras.sb_cache_key('abc', ['sponsor', 'intro']),
+                         extras.sb_cache_key('abc', ['intro', 'sponsor']))
+        self.assertNotEqual(extras.sb_cache_key('abc', ['sponsor']),
+                            extras.sb_cache_key('abc', ['intro']))
+
+    def test_the_request_timeout_is_the_callers(self):
+        from unittest.mock import patch
+        with patch.object(extras, '_default_get', return_value=b'[]') as get:
+            extras.fetch_segments('abc', timeout=0.7)
+            extras.fetch_votes('abc', timeout=0.3)
+            extras.fetch_branding('abc', timeout=0.2)
+        self.assertEqual([0.7, 0.3, 0.2], [call.kwargs['timeout'] for call in get.call_args_list])
 
 
 if __name__ == '__main__':

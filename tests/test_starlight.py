@@ -169,7 +169,7 @@ class LiveTests(unittest.TestCase):
         }
         calls = []
 
-        def browse(channel_id, params='', continuation='', hl='en', gl='US', opener=None):
+        def browse(channel_id, params='', continuation='', hl='en', gl='US', opener=None, timeout=15):
             calls.append(continuation)
             return innertube.parse_listing_response({'contents': pages[continuation][0]})[0], \
                 pages[continuation][1]

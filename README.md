@@ -120,9 +120,10 @@ python3 -m unittest discover -s tests
 git config core.hooksPath .githooks
 ```
 
-`innertube.py`, `dash.py`, `extras.py`, `library.py` and `routes.py` are pure standard-library Python
-and are fully covered without Kodi or network access; `plugin.py` and
-`service.py` are thin Kodi adapters. Versioning and publishing follow
+`innertube.py`, `dash.py`, `extras.py`, `library.py`, `refresh.py` and `routes.py` are pure
+standard-library Python and are fully covered without Kodi or network access; `plugin.py` and
+`service.py` are thin Kodi adapters, and `default.py` is the plugin entry script that imports
+`plugin.py` once per reused interpreter. Versioning and publishing follow
 `VERSIONING.md` in `primez-x/kodi.addons` (see `AGENTS.md`).
 
 SponsorBlock and DeArrow data are CC BY-NC-SA 4.0 (sponsor.ajay.app /

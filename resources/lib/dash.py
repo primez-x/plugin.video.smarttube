@@ -17,13 +17,13 @@
     SPDX-License-Identifier: GPL-2.0-only
 """
 
+import html
 import os
 import re
 import sys
 import tempfile
 import threading
 import time
-from xml.sax.saxutils import escape, quoteattr
 
 HDR_TRANSFERS = ('COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084',
                  'COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67')
@@ -50,6 +50,22 @@ _XML_TEXT = re.compile('[\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]*\\
 
 def _text(value):
     return isinstance(value, str) and _XML_TEXT.match(value) is not None
+
+
+# xml.sax.saxutils imports urllib.request, a slow import on a cold interpreter.
+# A literal tab, line feed or carriage return in an attribute reads back as a
+# space, so these characters stay character references, as in quoteattr.
+_ATTRIBUTE_WHITESPACE = str.maketrans({'\t': '&#9;', '\n': '&#10;', '\r': '&#13;'})
+
+
+def _attribute(value):
+    """Return value as a quoted XML attribute value."""
+    return '"%s"' % html.escape(value).translate(_ATTRIBUTE_WHITESPACE)
+
+
+def _text_node(value):
+    """Return value as XML element text: escape &, < and >."""
+    return html.escape(value, quote=False)
 
 
 def _usable(fmt):
@@ -127,12 +143,12 @@ def _representation(fmt):
     else:
         attributes['audioSamplingRate'] = fmt.get('audioSampleRate') or 44100
     lines = ['   <Representation %s>' % ' '.join(
-        '%s=%s' % (name, quoteattr(str(value))) for name, value in attributes.items())]
+        '%s=%s' % (name, _attribute(str(value))) for name, value in attributes.items())]
     if mime.startswith('audio/'):
         lines.append('    <AudioChannelConfiguration schemeIdUri='
                      '"urn:mpeg:dash:23003:3:audio_channel_configuration:2011" value="%d"/>'
                      % (fmt.get('audioChannels') or 2))
-    lines += ['    <BaseURL>%s</BaseURL>' % escape(fmt['url']),
+    lines += ['    <BaseURL>%s</BaseURL>' % _text_node(fmt['url']),
               '    <SegmentBase indexRange="%s">' % _range(fmt['indexRange']),
               '     <Initialization range="%s"/>' % _range(fmt['initRange']),
               '    </SegmentBase>',
@@ -154,7 +170,7 @@ def manifest(formats, hdr=False):
              % duration,
              ' <Period>',
              '  <AdaptationSet contentType="video" mimeType=%s subsegmentAlignment="true">'
-             % quoteattr(_mime(videos[0])[0])]
+             % _attribute(_mime(videos[0])[0])]
     for fmt in videos:
         lines += _representation(fmt)
     lines.append('  </AdaptationSet>')
@@ -164,7 +180,7 @@ def manifest(formats, hdr=False):
         if track.get('id'):
             # name and original are inputstream.adaptive attributes.
             attributes += ' lang=%s name=%s' % (
-                quoteattr(track['id'].partition('.')[0]), quoteattr(track.get('displayName') or ''))
+                _attribute(track['id'].partition('.')[0]), _attribute(track.get('displayName') or ''))
             if track.get('audioIsDefault'):
                 attributes += ' original="true"'
         lines.append('  <AdaptationSet%s>' % attributes)

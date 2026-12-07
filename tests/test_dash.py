@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 from xml.etree import ElementTree
+from xml.sax.saxutils import escape, quoteattr
 
 sys.path.insert(0, str(Path(__file__).parents[1] / 'resources' / 'lib'))
 import dash  # noqa: E402
@@ -248,6 +249,46 @@ class ManifestServerTests(unittest.TestCase):
         )
         proc = subprocess.run([sys.executable, '-c', code], check=False)
         self.assertEqual(0, proc.returncode)
+
+
+    def test_dash_import_does_not_load_urllib_request(self):
+        # xml.sax.saxutils imports urllib.request, which costs a cold interpreter on CoreELEC.
+        import subprocess
+        code = (
+            "import sys; sys.path.insert(0, %r); import dash; "
+            "assert 'urllib.request' not in sys.modules, 'urllib.request'; "
+            "assert 'xml.sax' not in sys.modules, 'xml.sax'"
+            % str(Path(__file__).parents[1] / 'resources' / 'lib')
+        )
+        proc = subprocess.run([sys.executable, '-I', '-c', code], check=False,
+                              capture_output=True, text=True)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+
+
+class EscapeTests(unittest.TestCase):
+    """Every value must read back unchanged from an attribute and from element text."""
+
+    SAMPLES = ('plain', 'a&b', '<tag>', '"quoted"', "it's", 'both "\' quotes', 'tab\there',
+               'line\nbreak', 'cr\rhere', ']]>', '&amp;', 'https://x.test/a?b=1&c=%3D&d="e"',
+               'English (United States) original', 'Fran\u00e7ais \U0001F600', '')
+
+    def test_attribute_values_read_back_unchanged(self):
+        for value in self.SAMPLES:
+            with self.subTest(value=value):
+                element = ElementTree.fromstring('<a v=%s/>' % dash._attribute(value))
+                self.assertEqual(value, element.get('v'))
+                self.assertEqual(ElementTree.fromstring('<a v=%s/>' % quoteattr(value)).get('v'),
+                                 element.get('v'), 'same value as xml.sax.saxutils.quoteattr')
+
+    def test_text_reads_back_unchanged(self):
+        for value in self.SAMPLES:
+            if '\r' in value:
+                continue  # XML parsers turn a carriage return in text into a line feed.
+            with self.subTest(value=value):
+                self.assertEqual(value, ElementTree.fromstring(
+                    '<a>%s</a>' % dash._text_node(value)).text or '')
+                self.assertEqual(escape(value), dash._text_node(value),
+                                 'same text as xml.sax.saxutils.escape')
 
 
 if __name__ == '__main__':
