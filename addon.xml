@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.video.smarttube" name="SmartTube" version="0.5.6" provider-name="primez-x">
+<addon id="plugin.video.smarttube" name="SmartTube" version="0.5.7" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -18,7 +18,10 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.5.6
+        <news>v0.5.7
+- Use the new version directly after an update. Until now, the lists could run the previous version until Kodi restarted.
+
+v0.5.6
 - Subscriptions and Live now open at once from the last saved list. The background service updates both lists while no video plays. When the feed of a channel fails, Subscriptions keeps the last videos of that channel.
 - A click on a live stream in Live now starts the stream without a new channel check.
 - Faster clicks: SmartTube no longer keeps working after a list is shown, so Kodi reuses the running add-on for the next click. Missing channel pictures and names, and DeArrow titles that did not arrive in time, now load in the background service.
