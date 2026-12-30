@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -328,79 +329,50 @@ def _home(handle, base):
 
 
 def _hdr_output():
-    """True when Kodi can show HDR video from an inputstream add-on.
-
-    Kodi 21 passes the colour data of add-on streams but never sets the HDR
-    type, so the display shows HDR video as SDR with wrong colours. Kodi 22
-    sets the type (xbmc commit 085c4d3, "[InputStreamAddon] Implemented HDR
-    types"). A Kodi 21 build with that commit still reports 21, so the hdr
-    setting 'on' skips the version check.
-    """
-    mode = _addon().getSetting('hdr') or 'auto'
-    if mode == 'off' or not xbmc.getInfoLabel('System.SupportedHDRTypes'):
-        return False
-    major = xbmc.getInfoLabel('System.BuildVersion').partition('.')[0]
-    return mode == 'on' or (major.isdigit() and int(major) >= 22)
+    return dash.hdr_output(_addon().getSetting('hdr') or 'auto',
+                           xbmc.getInfoLabel('System.SupportedHDRTypes'),
+                           xbmc.getInfoLabel('System.BuildVersion'))
 
 
 def _dash_manifest(video_id, info, port, manifest_dir=None):
-    """Write the MPD of a video that is not live; return (url, 'dash') or ('', '').
+    """Write the MPD of a video that is not live; return the URL or ''.
 
     The service serves the manifest directory on port.
     """
-    if info.get('is_live') or not port:
-        return '', ''
+    if not port:
+        return ''
     manifest = dash.manifest(dash.use_fastest_server(info.get('adaptive')), hdr=_hdr_output())
     if not manifest:
-        return '', ''
+        return ''
     # One file per video: the service treats a new URL as a new video.
     name = dash.manifest_name(video_id)
     if not name:
-        return '', ''
+        return ''
     directory = manifest_dir or CACHE.directory
     try:
         library.write_text(os.path.join(directory, name), manifest)
     except OSError as exc:
         _log('Cannot write the DASH manifest of %s: %s' % (video_id, exc), xbmc.LOGWARNING)
-        return '', ''
-    return 'http://127.0.0.1:%s/%s' % (port, name), 'dash'
+        return ''
+    return 'http://127.0.0.1:%s/%s' % (port, name)
 
 
 def _playback(video_id, language=None, region=None, prefer_live=False):
-    """Return (url, kind, info, client_name) of the best stream; url is '' without one.
-
-    DASH from the adaptive formats of any client wins, then the first manifest,
-    then the first progressive file. Each client is asked once, in order. A
-    manifest stops the search when no DASH can follow: for a live video, or
-    while the service serves no manifests.
-    """
+    """Return (url, kind, info, client_name) of the best stream; see dash.best_stream."""
     if language is None or region is None:
         language, region = _locale()
     home = xbmcgui.Window(10000)
     port = home.getProperty('SmartTube.ManifestPort')
     port = port if port.isdigit() else ''
     manifest_dir = home.getProperty('SmartTube.ManifestDir') or CACHE.directory
-    # Without a stream, the first playable response gives the reason, else the last one.
-    best, shown = None, (None, '')
     try:
-        for info, client_name in innertube.player_responses(
-                video_id, hl=language, gl=region, prefer_live=prefer_live):
-            if not (shown[0] and shown[0]['playable']):
-                shown = (info, client_name)
-            if not info['playable']:
-                continue
-            url, kind = _dash_manifest(video_id, info, port, manifest_dir=manifest_dir)
-            if url:
-                return url, kind, info, client_name
-            url, kind = innertube.choose_stream(info)
-            manifest = kind in ('dash', 'hls')
-            if manifest and (info.get('is_live') or not port):
-                return url, kind, info, client_name
-            if url and (best is None or (manifest and best[1] == 'progressive')):
-                best = (url, kind, info, client_name)
+        return dash.best_stream(
+            innertube.player_responses(video_id, hl=language, gl=region, prefer_live=prefer_live),
+            lambda info: _dash_manifest(video_id, info, port, manifest_dir=manifest_dir),
+            innertube.choose_stream, dash_served=bool(port))
     except innertube.InnertubeError as exc:
         _log('Playback failed for %s: %s' % (video_id, exc), xbmc.LOGWARNING)
-    return best or ('', '') + shown
+        return '', '', None, ''
 
 
 def _resolve_play(handle, video_id, history=False, prefer_live=False, playback=None):
@@ -468,7 +440,7 @@ def _resolve(handle, video_id, history, prefer_live, playback, votes, votes_futu
         'thumbnail': 'https://i.ytimg.com/vi/%s/hqdefault.jpg' % video_id,
         'duration': info.get('length_seconds') or 0, 'is_live': info.get('is_live'),
     }) if history else '')
-    list_item = xbmcgui.ListItem(path=url)
+    list_item = xbmcgui.ListItem(path=url, offscreen=True)
     list_item.setProperty('Starlight.Source', 'YouTube')
     list_item.setProperty('IsLive', 'true' if info.get('is_live') else 'false')
     list_item.setProperty('Starlight.IsLive', 'true' if info.get('is_live') else 'false')
@@ -489,9 +461,7 @@ def _resolve(handle, video_id, history, prefer_live, playback, votes, votes_futu
         list_item.setMimeType(
             'application/dash+xml' if kind == 'dash'
             else 'application/vnd.apple.mpegurl')
-    subtitles = [track['url'] + '&fmt=vtt' if '?' in track['url']
-                 else track['url'] + '?fmt=vtt'
-                 for track in info.get('captions') or []]
+    subtitles = [dash.caption_vtt_url(track['url']) for track in info.get('captions') or []]
     if subtitles:
         list_item.setSubtitles(subtitles)
     xbmcplugin.setResolvedUrl(handle, True, list_item)
@@ -751,6 +721,20 @@ def _section(handle, base, route, language=None, region=None):
     return True
 
 
+def _warm_service():
+    """Ask the service to connect to YouTube before a click; never wait for the answer."""
+    home = xbmcgui.Window(10000)
+    port, token = home.getProperty('SmartTube.ManifestPort'), home.getProperty('SmartTube.ServerToken')
+    if not port or not token:
+        return
+    try:
+        with socket.create_connection(('127.0.0.1', int(port)), timeout=0.1) as sock:
+            sock.sendall(('GET /warm HTTP/1.1\r\nHost: 127.0.0.1\r\nX-SmartTube-Token: %s\r\n'
+                          'Connection: close\r\n\r\n' % token).encode('ascii'))
+    except (OSError, ValueError):
+        pass  # Without the service the first click connects.
+
+
 def main(argv=None):
     _STATE.addon = xbmcaddon.Addon()
     argv = argv if argv is not None else sys.argv
@@ -763,6 +747,8 @@ def main(argv=None):
         route = routes.parse_route(path, query_string)
         STORE.migrate_follows(lambda: library.legacy_setting(PROFILE, 'followed_channels'))
         language, region = _locale()
+        if route.action not in ('play', 'play_channel'):
+            _warm_service()
         if route.action == 'home':
             _home(handle, base)
         elif _section(handle, base, route, language=language, region=region):

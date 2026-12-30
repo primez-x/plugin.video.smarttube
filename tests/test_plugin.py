@@ -814,6 +814,30 @@ class PluginTests(unittest.TestCase):
             self.run_route('play/', 'video_id=abc')
         self.assertEqual(1, votes.call_count)
 
+    def test_captions_ask_for_vtt_once(self):
+        playback = player_response()
+        playback['captions']['playerCaptionsTracklistRenderer']['captionTracks'][0]['baseUrl'] += '&fmt=srv3'
+        with patch.object(innertube, '_default_opener', return_value=json.dumps(playback).encode()):
+            self.run_route('play/', 'video_id=abc')
+        self.kodi.setResolvedUrl.call_args.args[2].setSubtitles.assert_called_once_with(
+            ['https://example.test/captions?lang=en&fmt=vtt'])
+
+    def test_listings_ask_the_service_to_connect_to_youtube(self):
+        import dash
+        warmed = []
+        server = dash.ManifestServer(str(self.profile), server_token='secret', on_warm=lambda: warmed.append(1))
+        self.addCleanup(server.close)
+        properties = {'SmartTube.ManifestPort': str(server.port), 'SmartTube.ServerToken': 'secret'}
+        self.gui.Window.return_value.getProperty.side_effect = lambda key: properties.get(key, '')
+        self.run_route('')
+        deadline = time.monotonic() + 2
+        while not warmed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual([1], warmed)
+        server.close()
+        self.run_route('')  # A dead service never breaks a listing.
+        self.assertEqual(2, self.kodi.endOfDirectory.call_count)
+
     def test_manifest_dir_property_overrides_cache_dir(self):
         import test_dash
         custom_dir = self.profile / 'ramfs'

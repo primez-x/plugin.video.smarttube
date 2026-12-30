@@ -140,9 +140,125 @@ class NetPoolTests(unittest.TestCase):
         with patch.object(net.time, 'monotonic', return_value=later + 240):
             self.assertEqual(b'plain ok', net.request('GET', self.url('/plain'), timeout=5))
 
+    def idle(self):
+        return sum(pool.qsize() for pool in net._POOLS.values())
+
+    def test_warm_connects_once_and_the_next_request_uses_the_connection(self):
+        self.assertTrue(net.warm(self.url('/')))
+        self.assertFalse(net.warm(self.url('/')), 'a fresh connection is already there')
+        self.assertEqual(1, self.idle())
+        warmed = net._POOLS[('http', '127.0.0.1', self.port)].queue[0][0].sock.getsockname()[1]
+        net.request('GET', self.url('/plain'), timeout=5)
+        self.assertEqual([warmed], self.client_ports)
+
+    def test_warm_replaces_a_connection_that_expires_soon(self):
+        from unittest.mock import patch
+        import time
+        self.assertTrue(net.warm(self.url('/')))
+        with patch.object(net.time, 'monotonic', return_value=time.monotonic() + net._IDLE_TIMEOUT - 10):
+            self.assertTrue(net.warm(self.url('/')))
+
+    def test_warm_never_raises(self):
+        import socket
+        with socket.socket() as unused:
+            unused.bind(('127.0.0.1', 0))  # bound but not listening: refused
+            self.assertFalse(net.warm('http://127.0.0.1:%d/' % unused.getsockname()[1]))
+        self.assertFalse(net.warm('ftp://example.test/'))
+        self.assertEqual(0, self.idle())
+
+    def test_connections_send_small_packets_at_once(self):
+        import socket
+        net.warm(self.url('/'))
+        sock = net._POOLS[('http', '127.0.0.1', self.port)].queue[0][0].sock
+        self.assertTrue(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+
+    def test_a_stream_returns_to_the_pool_only_after_the_full_body(self):
+        for size, reusable, idle in ((None, True, 1), (2, True, 0), (None, False, 0)):
+            with self.subTest(size=size, reusable=reusable):
+                net.close_all()
+                status, _, _, response, release = net.open_stream(self.url('/plain'), timeout=5)
+                self.assertEqual(200, status)
+                response.read1(size or 100)
+                release(reusable)
+                self.assertEqual(idle, self.idle())
+        net.close_all()
+        _, _, _, response, release = net.open_stream(self.url('/plain'), timeout=5)
+        response.read1(100)
+        release(True)
+        self.assertEqual(b'plain ok', net.request('GET', self.url('/plain'), timeout=5))
+        self.assertEqual(self.client_ports[-2], self.client_ports[-1])
+
+    def test_a_stream_keeps_the_encoding_of_the_caller_and_retries_a_stale_socket(self):
+        net.request('GET', self.url('/plain'), timeout=5)
+        self.drop_next_keepalive = True
+        status, _, _, response, release = net.open_stream(
+            self.url('/plain'), headers={'Accept-Encoding': 'identity'}, timeout=5)
+        self.assertEqual((200, b'plain ok'), (status, response.read()))
+        release(True)
+        self.assertEqual('identity', self.request_headers[-1]['Accept-Encoding'])
+
+    def test_another_thread_can_abort_a_stalled_request_in_every_phase(self):
+        # A closed file descriptor does not wake a thread that waits for the server.
+        import socket
+        import time
+        silent = socket.socket()
+        self.addCleanup(silent.close)
+        silent.bind(('127.0.0.1', 0))
+        silent.listen(5)
+        silent_port = silent.getsockname()[1]
+        for name, url in (('response', 'http://127.0.0.1:%d/' % silent_port),
+                          ('TLS handshake', 'https://127.0.0.1:%d/' % silent_port),
+                          ('TCP connect', 'http://10.255.255.1:81/')):
+            with self.subTest(phase=name):
+                conns, errors = [], []
+
+                def run():
+                    try:
+                        net.open_stream(url, timeout=20, on_connection=conns.append)
+                    except OSError as exc:
+                        errors.append(exc)
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                time.sleep(0.2)
+                conns[0].abort()
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(1, len(errors))
+
+    def test_an_abort_before_the_connect_stops_the_request(self):
+        with self.assertRaises(OSError):
+            net.open_stream(self.url('/plain'), timeout=5, on_connection=lambda conn: conn.abort())
+        self.assertEqual([], self.client_ports)
+
     def test_the_pool_keeps_a_socket_for_every_dearrow_worker(self):
         import extras
         self.assertGreaterEqual(net._POOL_SIZE, extras.DEARROW_WORKERS)
+
+    def test_on_release_runs_before_pooling_and_aborted_sockets_are_not_pooled(self):
+        events = []
+
+        def attach(conn):
+            events.append(('attach', self.idle()))
+
+        def detach(conn):
+            events.append(('release', self.idle()))
+
+        self.assertEqual(b'plain ok', net.request(
+            'GET', self.url('/plain'), timeout=5, on_connection=attach, on_release=detach))
+        self.assertEqual([('attach', 0), ('release', 0)], events)
+        self.assertEqual(1, self.idle())
+        # An aborted connection never returns to the pool even if a response finished.
+        net.close_all()
+        aborted = []
+
+        def abort_on_release(conn):
+            conn.aborted = True
+            aborted.append(conn)
+
+        self.assertEqual(b'plain ok', net.request(
+            'GET', self.url('/plain'), timeout=5, on_release=abort_on_release))
+        self.assertEqual(1, len(aborted))
+        self.assertEqual(0, self.idle())
 
 
 if __name__ == '__main__':

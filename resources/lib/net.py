@@ -14,6 +14,7 @@ import gzip
 import http.client
 import io
 import queue
+import socket
 import ssl
 import threading
 import time
@@ -49,6 +50,64 @@ _POOLS = {}
 _POOLS_LOCK = threading.Lock()
 
 
+class _HTTPConnection(http.client.HTTPConnection):
+    """An HTTP connection that another thread can abort in every phase.
+
+    http.client publishes a socket only after the connect or the TLS handshake
+    ends, and close() does not wake a thread that waits on the socket. This
+    class publishes each socket before the wait, and abort() shuts the socket
+    down. http.client sets TCP_NODELAY.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = self._dial
+        self._wire = None
+        self.aborted = False
+
+    def _publish(self, sock):
+        # Publish first, check second: abort() sets the flag first and reads the socket second.
+        self._wire = sock
+        if self.aborted:
+            sock.close()
+            raise ConnectionAbortedError('The connection was aborted')
+
+    def _dial(self, address, timeout, source_address=None):
+        error = None
+        for family, kind, proto, _, target in socket.getaddrinfo(*address, type=socket.SOCK_STREAM):
+            sock = socket.socket(family, kind, proto)
+            self._publish(sock)
+            try:
+                sock.settimeout(timeout)
+                sock.connect(target)
+                return sock
+            except OSError as exc:
+                error = exc
+                sock.close()
+        raise error or OSError('No address for %s' % address[0])
+
+    def abort(self):
+        """Wake the thread that uses this connection; that thread closes the socket."""
+        self.aborted = True
+        sock = self._wire
+        if sock is None:
+            return
+        try:
+            # SSLSocket.shutdown() would drop the TLS state while the other thread uses that state.
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        except OSError:
+            sock.close()  # Not connected yet: the connect call then fails at once.
+
+
+class _HTTPSConnection(_HTTPConnection, http.client.HTTPSConnection):
+    def connect(self):
+        http.client.HTTPConnection.connect(self)
+        self.sock = _SSL_CONTEXT.wrap_socket(
+            self.sock, server_hostname=self.host, do_handshake_on_connect=False)
+        self._publish(self.sock)
+        self.sock.do_handshake()
+
+
 def _pool_for(key):
     pool = _POOLS.get(key)
     if pool is None:
@@ -62,9 +121,8 @@ def _pool_for(key):
 
 def _open_connection(scheme, host, port, timeout):
     if scheme == 'https':
-        return http.client.HTTPSConnection(
-            host, port, timeout=timeout, context=_SSL_CONTEXT)
-    return http.client.HTTPConnection(host, port, timeout=timeout)
+        return _HTTPSConnection(host, port, timeout=timeout, context=_SSL_CONTEXT)
+    return _HTTPConnection(host, port, timeout=timeout)
 
 
 def _acquire(scheme, host, port, timeout):
@@ -89,7 +147,7 @@ def _acquire(scheme, host, port, timeout):
 
 def _release(key, conn, response):
     connection_header = (response.getheader('Connection') or '').lower()
-    if response.will_close or response.version != 11 or 'close' in connection_header:
+    if conn.aborted or response.will_close or response.version != 11 or 'close' in connection_header:
         _close_quietly(conn)
         return
     try:
@@ -141,7 +199,8 @@ def _parse_url(url):
     return scheme, parts.hostname, port, target
 
 
-def _send_once(method, scheme, host, port, target, data, headers, timeout, idempotent):
+def _send_once(method, scheme, host, port, target, data, headers, timeout, idempotent,
+               on_connection=None, on_release=None):
     key = (scheme, host, port)
     for attempt in range(2):
         if attempt == 0:
@@ -149,27 +208,43 @@ def _send_once(method, scheme, host, port, target, data, headers, timeout, idemp
         else:
             conn, reused = _open_connection(scheme, host, port, timeout), False
         written = False
+        detached = False
+
+        def detach():
+            nonlocal detached
+            if not detached and on_release is not None:
+                detached = True
+                on_release(conn)
+
         try:
+            if on_connection is not None:
+                on_connection(conn)
+                if conn.aborted:
+                    raise ConnectionAbortedError('The connection was aborted')
             conn.request(method, target, body=data, headers=headers)
             written = True
             response = conn.getresponse()
             raw = response.read()
         except _STALE_ERRORS as exc:
+            detach()
             _close_quietly(conn)
             # The server can have run a written request: send a request again only if repeats are harmless.
-            if reused and attempt == 0 and (idempotent or not written):
+            if reused and attempt == 0 and not conn.aborted and (idempotent or not written):
                 continue
             raise urllib.error.URLError(exc)
         except http.client.HTTPException as exc:
+            detach()
             _close_quietly(conn)
             raise urllib.error.URLError(exc)
         except BaseException:
+            detach()
             _close_quietly(conn)
             raise
         status = response.status
         reason = response.reason
         resp_headers = response.headers
         encoding = response.getheader('Content-Encoding')
+        detach()
         _release(key, conn, response)
         try:
             body = _decompress(raw, encoding)
@@ -192,7 +267,8 @@ def time_left(deadline, limit):
     return min(limit, left)
 
 
-def request(method, url, data=None, headers=None, timeout=15, idempotent=False):
+def request(method, url, data=None, headers=None, timeout=15, idempotent=False,
+            on_connection=None, on_release=None):
     """Send an HTTP/HTTPS request through the shared keep-alive pool.
 
     idempotent=True marks a request that is safe to send twice, for example
@@ -205,7 +281,8 @@ def request(method, url, data=None, headers=None, timeout=15, idempotent=False):
     for redirects in range(_MAX_REDIRECTS + 1):
         scheme, host, port, target = _parse_url(current_url)
         status, reason, resp_headers, body = _send_once(
-            method, scheme, host, port, target, data, req_headers, timeout, idempotent)
+            method, scheme, host, port, target, data, req_headers, timeout, idempotent,
+            on_connection=on_connection, on_release=on_release)
         if method == 'GET' and status in _REDIRECT_STATUSES:
             location = resp_headers.get('Location')
             if location and redirects < _MAX_REDIRECTS:
@@ -222,6 +299,79 @@ def request(method, url, data=None, headers=None, timeout=15, idempotent=False):
             return body
         raise urllib.error.HTTPError(
             current_url, status, reason, resp_headers, io.BytesIO(body))
+
+
+def warm(url, timeout=5):
+    """Put a connected socket for the host of url into the pool.
+
+    Return True for a new connection. Return False when the pool already has a
+    fresh connection, or when the connect fails: a later request then connects.
+    """
+    try:
+        scheme, host, port, _ = _parse_url(url)
+        pool = _pool_for((scheme, host, port))
+        now = time.monotonic()
+        with pool.mutex:
+            if any(now - last_used < _IDLE_TIMEOUT - 30 for _, last_used in pool.queue):
+                return False
+        conn = _open_connection(scheme, host, port, timeout)
+        try:
+            conn.connect()
+            pool.put_nowait((conn, time.monotonic()))
+        except BaseException:
+            _close_quietly(conn)
+            raise
+    except (OSError, ValueError, http.client.HTTPException, queue.Full):
+        return False
+    return True
+
+
+def open_stream(url, headers=None, timeout=15, use_pool=True, on_connection=None):
+    """Send a GET and return (status, reason, headers, response, release) before the body.
+
+    Redirects and the content encoding are left to the caller. The caller calls
+    release(reusable) once. The connection returns to the pool only when
+    reusable is true and the body was read to the end.
+    on_connection(conn) runs before each connect or send, so another thread
+    can call conn.abort() at any time.
+    """
+    scheme, host, port, target = _parse_url(url)
+    key = (scheme, host, port)
+    req_headers = _prepare_headers(headers)
+    for attempt in range(2):
+        if use_pool and attempt == 0:
+            conn, reused = _acquire(scheme, host, port, timeout)
+        else:
+            conn, reused = _open_connection(scheme, host, port, timeout), False
+        try:
+            if on_connection is not None:
+                on_connection(conn)
+                if conn.aborted:
+                    raise ConnectionAbortedError('The connection was aborted')
+            conn.request('GET', target, headers=req_headers)
+            response = conn.getresponse()
+        except _STALE_ERRORS as exc:
+            _close_quietly(conn)
+            if reused and not conn.aborted:
+                continue
+            raise urllib.error.URLError(exc)
+        except http.client.HTTPException as exc:
+            _close_quietly(conn)
+            raise urllib.error.URLError(exc)
+        except BaseException:
+            _close_quietly(conn)
+            raise
+
+        def release(reusable):
+            # read1() closes the response after a truncated body too, so only the length is proof.
+            complete = response.length == 0
+            response.close()
+            if reusable and complete and not conn.aborted:
+                _release(key, conn, response)
+            else:
+                _close_quietly(conn)
+
+        return response.status, response.reason, response.headers, response, release
 
 
 def close_all():

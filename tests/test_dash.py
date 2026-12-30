@@ -6,11 +6,16 @@ every later stream seeks to. A manifest with WebM audio, or with audio
 before video, starts audio seconds before video after every seek, and the
 picture freezes until the audio catches up (2026-10-30).
 """
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 from xml.etree import ElementTree
@@ -263,6 +268,583 @@ class ManifestServerTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, '-I', '-c', code], check=False,
                               capture_output=True, text=True)
         self.assertEqual(0, proc.returncode, proc.stderr)
+
+
+class CaptionUrlTests(unittest.TestCase):
+    def test_the_format_is_always_vtt_and_other_parameters_stay(self):
+        # YouTube already sends fmt=srv3; a second fmt=vtt returned XML that Kodi cannot read.
+        for url, expected in (
+                ('https://x.test/t?v=a&fmt=srv3&lang=en', 'https://x.test/t?v=a&lang=en&fmt=vtt'),
+                ('https://x.test/t?lang=en', 'https://x.test/t?lang=en&fmt=vtt'),
+                ('https://x.test/t', 'https://x.test/t?fmt=vtt'),
+                ('https://x.test/t?name=&sig=a%3Db%2Cc', 'https://x.test/t?name=&sig=a%3Db%2Cc&fmt=vtt'),
+                ('http://[broken', 'http://[broken')):
+            with self.subTest(url=url):
+                self.assertEqual(expected, dash.caption_vtt_url(url))
+
+
+class InitialVideoTests(unittest.TestCase):
+    def test_the_largest_video_that_fits_the_screen(self):
+        videos = [video(1, 'vp9', height) for height in (2160, 1440, 1080, 480)]
+        for screen, height in (((3840, 2160), 2160), ((1920, 1080), 1080), ((2000, 1200), 1080),
+                               ((0, 0), 2160), ((100, 50), 2160)):
+            with self.subTest(screen=screen):
+                self.assertEqual(height, dash.choose_initial_video(videos, *screen)['height'])
+
+
+class FastestServerTests(unittest.TestCase):
+    def test_host_names_resolve_in_parallel(self):
+        # One slow DNS answer after the other delayed the start by the sum of the answers.
+        barrier = threading.Barrier(3)
+
+        def lookup(host, port, **kwargs):
+            barrier.wait(5)  # BrokenBarrierError when the lookups run in sequence
+            raise OSError('unknown host')
+        with patch.object(dash.socket, 'getaddrinfo', side_effect=lookup):
+            self.assertEqual('a', dash._first_to_connect(('a', 'b', 'c')))
+
+
+BLOB = bytes(range(256)) * 16384  # 4 MB
+
+
+class MediaServer(object):
+    """A media server with one failure mode, on one loopback port."""
+
+    def __init__(self, test, mode='ok', blob=BLOB):
+        self.requests, self.ports, self.closed = [], [], threading.Event()
+        self.go = threading.Event()
+        media = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def do_POST(self):
+                self.do_GET()
+
+            def do_GET(self):
+                media.requests.append(self.headers.get('Range'))
+                media.ports.append(self.client_address[1])
+                if mode == 'error':
+                    self.send_response(503)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                if mode == 'silent':
+                    self.wait_for_close()
+                    return
+                if mode == 'stall_tail' and not self.headers['Range'].startswith('bytes=0-'):
+                    self.wait_for_close()
+                    return
+                start, end = self.headers['Range'][6:].split('-')
+                start, end = int(start), min(int(end), len(blob) - 1)
+                self.send_response(206)
+                self.send_header('Content-Type', 'video/webm')
+                if mode == 'bad_range':
+                    self.send_header('Content-Range', 'bytes %d-%d/%d' % (start + 10, end + 10, len(blob)))
+                else:
+                    self.send_header('Content-Range', 'bytes %d-%d/%d' % (start, end, len(blob)))
+                self.send_header('Content-Length', str(end - start + 1))
+                self.end_headers()
+                body = blob[start:end + 1]
+                if mode == 'lossy' or (mode == 'gated' and start == 0):
+                    sent = 100 if mode == 'lossy' else 65536
+                    self.wfile.write(body[:sent])
+                    if mode == 'lossy':
+                        self.wait_for_close()
+                        return
+                    media.go.wait(10)
+                    body = body[sent:]
+                if mode == 'dies' and start == 0:
+                    self.wfile.write(body[:100000])
+                    self.close_connection = True
+                    return
+                if mode == 'slow_tail' and start > 0:
+                    mid = len(body) // 2
+                    self.wfile.write(body[:mid])
+                    self.wfile.flush()
+                    time.sleep(0.15)
+                    body = body[mid:]
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    media.closed.set()
+
+            def wait_for_close(self):
+                self.connection.settimeout(10)
+                try:
+                    if not self.connection.recv(1):
+                        media.closed.set()
+                except TimeoutError:
+                    pass
+                except OSError:
+                    media.closed.set()
+                self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server.daemon_threads = True
+        self.server.handle_error = lambda *args: None  # A lost race closes the connection.
+        self.host = '127.0.0.1:%d' % self.server.server_address[1]
+        thread = threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+
+        def stop():
+            self.go.set()
+            self.server.shutdown()
+            self.server.server_close()
+            thread.join(5)
+        test.addCleanup(stop)
+
+
+class PrefetchTestCase(unittest.TestCase):
+    def setUp(self):
+        dash.net.close_all()
+        self.addCleanup(dash.net.close_all)
+
+    def hosts(self, *servers):
+        """Make YouTube list servers for every media URL; return the URL on the first server."""
+        names = tuple(server.host for server in servers)
+        patcher = patch.object(dash, '_media_hosts',
+                               side_effect=lambda url: names if names[0] in url else ())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return 'http://%s/videoplayback?id=1' % names[0]
+
+    def finish(self, stream):
+        for thread in stream.threads:
+            thread.join(5)
+        self.assertFalse(any(thread.is_alive() for thread in stream.threads))
+
+
+class PrefetchStreamTests(PrefetchTestCase):
+    def test_the_first_server_with_real_bytes_wins_and_the_others_are_closed(self):
+        silent, lossy = MediaServer(self, 'silent'), MediaServer(self, 'lossy')
+        broken, good = MediaServer(self, 'error'), MediaServer(self)
+        started = time.monotonic()
+        stream = dash.PrefetchStream(self.hosts(silent, lossy, broken, good), 300000, 2000)
+        self.finish(stream)
+        self.assertLess(time.monotonic() - started, 3, 'no wait for the timeout of a loser')
+        self.assertEqual(good.host, stream.winner_host)
+        self.assertEqual((BLOB[:300000], len(BLOB), 'video/webm'),
+                         (bytes(stream.buf), stream.total_len, stream.content_type))
+        self.assertTrue(silent.closed.wait(2) and lossy.closed.wait(2))
+        self.assertEqual(['bytes=0-299999'], good.requests)
+
+    def test_the_winning_connection_returns_to_the_pool(self):
+        good = MediaServer(self)
+        stream = dash.PrefetchStream(self.hosts(good), 300000, 2000)
+        self.finish(stream)
+        dash.net.request('GET', stream.winner_url, headers={'Range': 'bytes=5-9'}, timeout=5)
+        self.assertEqual(1, len(set(good.ports)))
+
+    def test_bytes_are_readable_before_the_cap_is_reached(self):
+        gated = MediaServer(self, 'gated')
+        stream = dash.PrefetchStream(self.hosts(gated), 300000, 2000)
+        self.assertEqual(BLOB[1000:3000], stream.read(1000, 3000))
+        self.assertFalse(stream.done)
+        gated.go.set()
+        self.assertEqual(BLOB[299000:300000], stream.read(299000, 400000))
+        self.finish(stream)
+
+    def test_all_servers_failing_ends_the_wait(self):
+        stream = dash.PrefetchStream(self.hosts(MediaServer(self, 'error'), MediaServer(self, 'error')), 1000)
+        self.assertTrue(stream.wait_winner())
+        self.finish(stream)
+        self.assertEqual((True, ''), (stream.failed, stream.winner_url))
+        self.assertEqual(b'', stream.read(0, 10))
+
+    def test_cancel_wakes_a_reader_and_closes_the_connections(self):
+        silent = MediaServer(self, 'silent')
+        stream = dash.PrefetchStream(self.hosts(silent), 1000)
+        results = []
+        reader = threading.Thread(target=lambda: results.append(stream.read(0, 10)))
+        reader.start()
+        time.sleep(0.1)
+        stream.cancel()
+        reader.join(1)
+        self.assertEqual([b''], results)
+        self.finish(stream)
+        self.assertTrue(silent.closed.wait(2))
+
+    def test_a_short_file_and_a_known_length_limit_the_download(self):
+        small = MediaServer(self, blob=BLOB[:500])
+        stream = dash.PrefetchStream(self.hosts(small), 300000, 2000)
+        self.finish(stream)
+        self.assertEqual((BLOB[:500], 500), (bytes(stream.buf), stream.total_len))
+        self.assertEqual(500, dash.PrefetchStream(self.hosts(small), 300000, total_hint=500).cap_bytes)
+
+
+CAPTIONS = [{'language': 'de', 'url': 'http://captions.test/t?lang=de&fmt=srv3'},
+            {'language': 'en-US', 'url': 'http://captions.test/t?lang=en-US'}]
+
+
+class SessionServerTests(PrefetchTestCase):
+    """The loopback server between inputstream.adaptive and YouTube."""
+
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.calls = []
+        self.answer = {'ok': True, 'title': 'Caf\u00e9'}
+        self.threads_before = set(threading.enumerate())
+        self.server = dash.ManifestServer(
+            tmp.name, server_token='secret',
+            on_resolve=lambda path, query, gone: self.calls.append((path, query)) or self.answer,
+            on_warm=lambda: self.calls.append('warm'))
+        self.addCleanup(self.server.close)
+        self.conn = http.client.HTTPConnection('127.0.0.1', self.server.port, timeout=10)
+        self.addCleanup(self.conn.close)
+
+    def get(self, path, method='GET', **headers):
+        """Request without redirects over one keep-alive connection."""
+        self.conn.request(method, path.replace('http://127.0.0.1:%d' % self.server.port, ''), headers=headers)
+        response = self.conn.getresponse()
+        return response, response.read()
+
+    def session(self, *servers, video_id='abc', captions=(), **kwargs):
+        url = self.hosts(*servers)
+        formats = [dict(fmt, url='%s&itag=%d' % (url, fmt['itag'])) for fmt in FOUR_K]
+        session = dash.build_prefetch_session(
+            video_id, formats, self.server.port, captions=captions, **kwargs)
+        self.server.register(session)
+        return session
+
+    def urls(self, session):
+        return [rep.find('d:BaseURL', NS).text for rep in parse(session.mpd).iter('{%s}Representation' % NS['d'])]
+
+    def test_the_manifest_equals_the_file_manifest_except_for_the_urls(self):
+        session = self.session(MediaServer(self), max_width=1920, max_height=1080)
+        response, body = self.get(session.url)
+        self.assertEqual((200, session.mpd), (response.status, body))
+
+        def shape(text):
+            return [(node.tag, node.attrib) for node in parse(text).iter()]
+        self.assertEqual(shape(dash.manifest(FOUR_K)), shape(body))
+        root = 'http://127.0.0.1:%d/' % self.server.port
+        self.assertEqual([root + 'r/%s/0' % session.token, root + 'm/%s/v' % session.token,
+                          root + 'm/%s/a' % session.token], self.urls(session))
+
+    def test_no_session_without_a_manifest_or_with_an_unsafe_id(self):
+        for video_id, formats in (('abc', [audio(140)]), ('../x', FOUR_K), ('abc', None),
+                                  ('abc', [dict(fmt, url=fmt['url'] + '\r\nX: 1') for fmt in FOUR_K])):
+            with self.subTest(video_id=video_id):
+                self.assertIsNone(dash.build_prefetch_session(video_id, formats, self.server.port))
+
+    def test_byte_ranges_come_from_memory_over_one_connection(self):
+        media = MediaServer(self)
+        session = self.session(media)
+        ports = set()
+        for span, first, last in (('bytes=0-219', 0, 219), ('bytes=220-1999', 220, 1999),
+                                  ('bytes=2000-900000', 2000, 900000)):
+            response, body = self.get('/m/%s/v' % session.token, Range=span)
+            ports.add(self.conn.sock.getsockname()[1])
+            self.assertEqual((206, 'bytes %d-%d/%d' % (first, last, len(BLOB)), 'bytes', 'video/webm'),
+                             (response.status, response.headers['Content-Range'],
+                              response.headers['Accept-Ranges'], response.headers['Content-Type']))
+            self.assertEqual(BLOB[first:last + 1], body)
+        self.assertEqual(1, len(ports))
+        self.assertEqual(2, len(media.requests), 'one request per stream')
+
+    def test_a_segment_past_the_cap_continues_from_the_winner(self):
+        media = MediaServer(self)
+        session = self.session(media)
+        self.finish(session.streams['v'])
+        response, body = self.get('/m/%s/v' % session.token, Range='bytes=2000-3999999')
+        self.assertEqual((206, BLOB[2000:4000000]), (response.status, body))
+        self.assertEqual('bytes=2097152-3999999', media.requests[-1])
+        self.assertIn(media.ports[-1], media.ports[:-1], 'the tail reuses a warm connection')
+        response, body = self.get('/m/%s/v' % session.token, Range='bytes=4000000-9999999')
+        self.assertEqual(307, response.status)
+        response, body = self.get('/m/%s/v' % session.token)
+        self.assertEqual((200, BLOB), (response.status, body))
+
+    def test_a_download_that_dies_midway_continues_from_youtube(self):
+        media = MediaServer(self, 'dies')
+        session = self.session(media)
+        response, body = self.get('/m/%s/v' % session.token, Range='bytes=50000-200000')
+        self.assertEqual((206, BLOB[50000:200001]), (response.status, body))
+
+    def test_a_truncated_download_never_returns_its_connection_to_the_pool(self):
+        stream = dash.PrefetchStream(self.hosts(MediaServer(self, 'dies')), 300000, 2000)
+        self.finish(stream)
+        self.assertEqual(100000, len(stream.buf))
+        self.assertEqual(0, sum(pool.qsize() for pool in dash.net._POOLS.values()))
+
+    def test_requests_that_memory_cannot_serve_redirect_to_the_winner(self):
+        silent, media = MediaServer(self, 'silent'), MediaServer(self)
+        session = self.session(silent, media)
+        url = session.streams['v'].fallback_url.replace(silent.host, media.host)
+        for span in ('bytes=2097152-2200000', 'bytes=-500', 'bytes=9-2', 'bytes=0-1,5-6'):
+            with self.subTest(span=span):
+                response, body = self.get('/m/%s/v' % session.token, Range=span)
+                self.assertEqual((307, url, b'', '0'), (
+                    response.status, response.headers['Location'], body, response.headers['Content-Length']))
+        response, _ = self.get('/r/%s/1' % session.token)
+        self.assertEqual((307, url.replace('itag=315', 'itag=303')),
+                         (response.status, response.headers['Location']))
+
+    def test_failed_downloads_redirect_to_the_url_from_youtube(self):
+        session = self.session(MediaServer(self, 'error'), MediaServer(self, 'error'))
+        response, _ = self.get('/m/%s/a' % session.token, Range='bytes=0-9')
+        self.assertEqual((307, session.streams['a'].fallback_url),
+                         (response.status, response.headers['Location']))
+        self.assertEqual(307, self.get('/r/%s/1' % session.token)[0].status)
+
+    def test_a_session_serves_the_whole_playback_after_the_bytes_expire(self):
+        # Kodi sends every segment request of a two-hour video to the session.
+        session = self.session(MediaServer(self))
+        self.finish(session.streams['v'])
+        session.created -= self.server.BUFFER_TTL + 1
+        for path in ('/m/%s/v', '/r/%s/1'):
+            response, _ = self.get(path % session.token, Range='bytes=0-9')
+            self.assertEqual(307, response.status)
+        self.assertEqual(0, len(session.streams['v'].buf))
+
+    def test_the_stop_of_a_video_keeps_the_next_video(self):
+        # Kodi resolves the next video first and reports the stop of the old video later.
+        media = MediaServer(self, 'gated')
+        playing, following = self.session(media, video_id='one'), self.session(media, video_id='two')
+        self.get(playing.url)
+        self.server.cancel_sessions()
+        self.assertFalse(playing.cancelled, 'Kodi has not started a video')
+        # A starts, B is resolved and open, then the stop of A arrives.
+        with patch.object(self.server, '_sessions', [playing]):
+            self.server.mark_playing()
+        self.get(following.url)
+        self.server.cancel_sessions()
+        self.assertTrue(playing.cancelled)
+        self.assertFalse(following.cancelled or following.streams['v'].cancelled)
+        media.go.set()
+        self.assertEqual(206, self.get('/m/%s/v' % following.token, Range='bytes=0-9')[0].status)
+        self.assertEqual(307, self.get('/m/%s/v' % playing.token, Range='bytes=0-9')[0].status)
+
+    def test_two_sessions_stay_and_the_playing_session_is_one_of_them(self):
+        media = MediaServer(self)
+        playing = self.session(media, video_id='one')
+        self.get(playing.url)
+        skipped, newest = self.session(media, video_id='two'), self.session(media, video_id='three')
+        self.assertEqual([307, 404, 307], [
+            self.get('/r/%s/1' % session.token)[0].status for session in (playing, skipped, newest)])
+        self.assertTrue(skipped.cancelled)
+
+    def test_a_client_that_closes_ends_the_handler_at_once(self):
+        session = self.session(MediaServer(self, 'silent'))
+        self.conn.request('GET', '/m/%s/v' % session.token, headers={'Range': 'bytes=0-9'})
+        deadline = time.monotonic() + 2
+        while not self.server._handlers and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.05)
+        self.conn.close()
+        started = time.monotonic()
+        while self.server._handlers and time.monotonic() - started < 2:
+            time.sleep(0.01)
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertFalse(session.streams['v'].done)
+
+    def test_close_ends_every_thread_while_requests_wait(self):
+        session = self.session(MediaServer(self, 'silent'), captions=())
+        self.conn.request('GET', '/m/%s/v' % session.token, headers={'Range': 'bytes=0-9'})
+        idle = http.client.HTTPConnection('127.0.0.1', self.server.port, timeout=5)
+        self.addCleanup(idle.close)
+        idle.request('GET', '/none')
+        idle.getresponse().read()  # the keep-alive connection stays open
+        handlers = list(self.server._handlers) + session.threads + [self.server._thread]
+        started = time.monotonic()
+        self.server.close()
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual([], [thread for thread in handlers if thread.is_alive()])
+
+    def test_captions_put_the_preferred_language_first(self):
+        requested = []
+
+        def fetch(method, url, timeout, **kwargs):
+            requested.append(url)
+            if 'lang=fr' in url:
+                raise OSError('offline')
+            return b'WEBVTT ' + url.encode()
+        captions = CAPTIONS + [{'language': 'fr', 'url': 'http://captions.test/t?lang=fr'},
+                               {'language': '../e', 'url': 'http://captions.test/t?lang=x'}]
+        with patch.object(dash.net, 'request', side_effect=fetch):
+            session = self.session(MediaServer(self), captions=captions, preferred_lang='en')
+            self.assertEqual(['captions.en-US.vtt', 'captions.de.vtt', 'captions.fr.vtt', 'captions.e.vtt'],
+                             [url.rpartition('/')[2] for url in session.subtitles])
+            session.threads[-1].join(5)
+            self.assertEqual(['http://captions.test/t?lang=en-US&fmt=vtt'], requested, 'only the first')
+            for _ in range(2):
+                response, body = self.get(session.subtitles[0])
+                self.assertEqual((200, 'text/vtt; charset=utf-8', b'WEBVTT ' + requested[0].encode()),
+                                 (response.status, response.headers['Content-Type'], body))
+                self.assertEqual(b'WEBVTT http://captions.test/t?lang=de&fmt=vtt',
+                                 self.get(session.subtitles[1])[1])
+            self.assertEqual(2, len(requested))
+            self.assertEqual(404, self.get(session.subtitles[2])[0].status)
+            self.assertEqual(404, self.get('/s/%s/9/captions.en.vtt' % session.token)[0].status)
+
+    def test_commands_need_the_token(self):
+        for path in ('/warm', '/resolve/play/?video_id=abc'):
+            for headers in ({}, {'X-SmartTube-Token': 'wrong'}):
+                self.assertEqual(403, self.get(path, **headers)[0].status)
+        self.assertEqual([], self.calls)
+        token = {'X-SmartTube-Token': 'secret'}
+        self.assertEqual(204, self.get('/warm', **token)[0].status)
+        response, body = self.get('/resolve/play/?video_id=abc&x=%26', **token)
+        self.assertEqual((200, self.answer), (response.status, json.loads(body)))
+        self.assertEqual(['warm', ('/play/', 'video_id=abc&x=%26')], self.calls)
+        self.answer = None
+        self.assertEqual(404, self.get('/resolve/playlist/x', **token)[0].status)
+
+    def test_a_server_without_a_token_refuses_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = dash.ManifestServer(directory, on_warm=self.fail)
+            self.addCleanup(server.close)
+            conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=5)
+            self.addCleanup(conn.close)
+            conn.request('GET', '/warm', headers={'X-SmartTube-Token': ''})
+            self.assertEqual(403, conn.getresponse().status)
+
+    def test_unknown_tokens_and_keys_are_not_served(self):
+        session = self.session(MediaServer(self))
+        for path in ('/m/%s/v' % ('0' * 24), '/m/%s/0' % session.token, '/r/%s/v' % session.token,
+                     '/r/%s/99' % session.token, '/m/%s/x' % session.token,
+                     '/dash-abc.mpd', '/p/%s/dash-abc.mpd' % ('0' * 24)):
+            self.assertEqual(404, self.get(path)[0].status, path)
+
+    def test_head_returns_matching_headers_without_a_body(self):
+        media = MediaServer(self)
+        with patch.object(dash.net, 'request', return_value=b'WEBVTT\n\n00:00.000 --> 00:01.000\nhi\n'):
+            session = self.session(media, captions=CAPTIONS, preferred_lang='en')
+            session.threads[-1].join(5)
+            self.finish(session.streams['v'])
+            for path, expected_status, expected_type in (
+                    (session.url, 200, 'application/dash+xml'),
+                    (session.subtitles[0], 200, 'text/vtt; charset=utf-8')):
+                response, body = self.get(path, method='HEAD')
+                self.assertEqual((expected_status, expected_type, b''),
+                                 (response.status, response.headers['Content-Type'], body))
+                self.assertGreater(int(response.headers['Content-Length']), 0)
+            response, body = self.get('/m/%s/v' % session.token, method='HEAD', Range='bytes=0-219')
+            self.assertEqual((206, 'bytes 0-219/%d' % len(BLOB), '220', b''),
+                             (response.status, response.headers['Content-Range'],
+                              response.headers['Content-Length'], body))
+            response, body = self.get('/r/%s/1' % session.token, method='HEAD')
+            self.assertEqual((307, b''), (response.status, body))
+
+    def test_bad_content_range_is_rejected_in_prefetch_and_tail(self):
+        bad, good = MediaServer(self, 'bad_range'), MediaServer(self)
+        stream = dash.PrefetchStream(self.hosts(bad, good), 300000, 2000)
+        self.finish(stream)
+        self.assertEqual(good.host, stream.winner_host)
+        bad_only = MediaServer(self, 'bad_range')
+        session = self.session(bad_only)
+        self.finish(session.streams['v'])
+        self.assertTrue(session.streams['v'].failed)
+
+    def test_stalled_tail_aborts_on_cancel(self):
+        media = MediaServer(self, 'stall_tail')
+        session = self.session(media)
+        self.finish(session.streams['v'])
+        client = http.client.HTTPConnection('127.0.0.1', self.server.port, timeout=5)
+        self.addCleanup(client.close)
+        client.request('GET', '/m/%s/v' % session.token, headers={'Range': 'bytes=2000-3999999'})
+        response = client.getresponse()
+        # Drain the buffered 2 MB prefix so the handler enters the stalled tail upstream.
+        prefix = response.read(2097152 - 2000)
+        self.assertEqual(2097152 - 2000, len(prefix))
+        deadline = time.monotonic() + 2
+        while len(media.requests) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        started = time.monotonic()
+        session.cancel()
+        self.assertTrue(media.closed.wait(2))
+        self.assertLess(time.monotonic() - started, 0.5)
+        client.close()
+
+    def test_stalled_caption_aborts_on_cancel(self):
+        silent = MediaServer(self, 'silent')
+        captions = [{'language': 'en', 'url': 'http://%s/timedtext?v=1' % silent.host}]
+        session = self.session(MediaServer(self), captions=captions, preferred_lang='en')
+        deadline = time.monotonic() + 2
+        while not silent.requests and time.monotonic() < deadline:
+            time.sleep(0.01)
+        started = time.monotonic()
+        session.cancel()
+        self.assertTrue(silent.closed.wait(2))
+        self.assertLess(time.monotonic() - started, 0.5)
+        session.threads[-1].join(2)
+        self.assertFalse(session.threads[-1].is_alive())
+
+    def test_mark_playing_matches_the_playing_session_url(self):
+        media = MediaServer(self, 'gated')
+        first, second = self.session(media, video_id='one'), self.session(media, video_id='two')
+        self.server.mark_playing(first.url)
+        # A late onAVStarted for first after second resolved must keep first as _playing.
+        self.server.mark_playing(first.url)
+        self.server.cancel_sessions()
+        self.assertTrue(first.cancelled)
+        self.assertFalse(second.cancelled)
+        media.go.set()
+
+    def test_gone_is_thread_safe_under_concurrent_checks(self):
+        # Resolve polls gone() from the handler thread while the worker thread checks gone() too.
+        def slow_resolve(path, query, gone):
+            errors = []
+
+            def poll():
+                try:
+                    for _ in range(400):
+                        if gone():
+                            errors.append('unexpected gone')
+                            return
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=poll) for _ in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(2)
+                if thread.is_alive():
+                    return {'ok': False, 'reason': 'deadlock'}
+            return {'ok': not errors, 'errors': [str(err) for err in errors]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            server = dash.ManifestServer(directory, server_token='secret', on_resolve=slow_resolve)
+            self.addCleanup(server.close)
+            conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=3)
+            self.addCleanup(conn.close)
+            conn.request('GET', '/resolve/play/?video_id=abc', headers={'X-SmartTube-Token': 'secret'})
+            response = conn.getresponse()
+            body = json.loads(response.read().decode('ascii'))
+            self.assertEqual((200, True), (response.status, body['ok']), body)
+
+    def test_slow_tail_body_survives_gaps_longer_than_client_check(self):
+        # A brief network pause during tail continuation must not invalidate Python's buffered reader.
+        media = MediaServer(self, 'slow_tail')
+        session = self.session(media)
+        self.finish(session.streams['v'])
+        response, body = self.get('/m/%s/v' % session.token, Range='bytes=2000-2200000')
+        self.assertEqual((206, BLOB[2000:2200001]), (response.status, body))
+
+    def test_stalled_tail_headers_abort_on_client_disconnect(self):
+        media = MediaServer(self, 'stall_tail')
+        session = self.session(media)
+        self.finish(session.streams['v'])
+        client = http.client.HTTPConnection('127.0.0.1', self.server.port, timeout=5)
+        self.addCleanup(client.close)
+        client.request('GET', '/m/%s/v' % session.token, headers={'Range': 'bytes=2000-3999999'})
+        response = client.getresponse()
+        prefix = response.read(2097152 - 2000)
+        self.assertEqual(2097152 - 2000, len(prefix))
+        deadline = time.monotonic() + 2
+        while len(media.requests) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        started = time.monotonic()
+        client.close()
+        self.assertTrue(media.closed.wait(2))
+        self.assertLess(time.monotonic() - started, 0.5)
 
 
 class EscapeTests(unittest.TestCase):
