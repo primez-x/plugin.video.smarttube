@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.video.smarttube" name="SmartTube" version="0.5.7" provider-name="primez-x">
+<addon id="plugin.video.smarttube" name="SmartTube" version="0.5.8" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -18,7 +18,10 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.5.7
+        <news>v0.5.8
+- Videos start faster when YouTube names an overloaded server first. SmartTube now connects to every server that YouTube lists for the video and plays from the one that answers first.
+
+v0.5.7
 - Use the new version directly after an update. Until now, the lists could run the previous version until Kodi restarted.
 
 v0.5.6

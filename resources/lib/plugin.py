@@ -350,7 +350,7 @@ def _dash_manifest(video_id, info, port, manifest_dir=None):
     """
     if info.get('is_live') or not port:
         return '', ''
-    manifest = dash.manifest(info.get('adaptive'), hdr=_hdr_output())
+    manifest = dash.manifest(dash.use_fastest_server(info.get('adaptive')), hdr=_hdr_output())
     if not manifest:
         return '', ''
     # One file per video: the service treats a new URL as a new video.

@@ -17,13 +17,17 @@
     SPDX-License-Identifier: GPL-2.0-only
 """
 
+import errno
 import html
 import os
 import re
+import selectors
+import socket
 import sys
 import tempfile
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 
 HDR_TRANSFERS = ('COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084',
                  'COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67')
@@ -192,6 +196,69 @@ def manifest(formats, hdr=False):
     return '\n'.join(lines)
 
 
+_MEDIA_HOST = '.googlevideo.com'
+
+
+def _media_hosts(url):
+    """The server in a media URL, then the other servers that the URL lists (mn, fvip)."""
+    parts = urlsplit(url)
+    if parts.scheme != 'https' or not parts.netloc.endswith(_MEDIA_HOST):
+        return ()
+    query = parse_qs(parts.query)
+    number, names = query.get('fvip', [''])[0], query.get('mn', [''])[0].split(',')[1:]
+    return (parts.netloc,) + tuple(
+        'rr%s---%s%s' % (number, name, _MEDIA_HOST) for name in names
+        if re.fullmatch('[0-9]{1,3}', number) and re.fullmatch('[a-z0-9-]{1,40}', name))
+
+
+def _first_to_connect(hosts, timeout=2):
+    """The host that accepts a TCP connection first, or the first host when none does."""
+    with selectors.DefaultSelector() as selector:
+        socks = []
+        try:
+            addresses = []
+            for host in hosts:
+                try:
+                    addresses.append((host, socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)[0]))
+                except OSError:
+                    continue
+            for host, (family, kind, proto, _, address) in addresses:
+                sock = socket.socket(family, kind, proto)
+                socks.append(sock)
+                sock.setblocking(False)
+                if sock.connect_ex(address) in (0, errno.EINPROGRESS, errno.EWOULDBLOCK):
+                    selector.register(sock, selectors.EVENT_WRITE, host)
+            deadline = time.monotonic() + timeout
+            while selector.get_map() and time.monotonic() < deadline:
+                for key, _ in selector.select(deadline - time.monotonic()):
+                    if not key.fileobj.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                        return key.data
+                    selector.unregister(key.fileobj)
+        finally:
+            for sock in socks:
+                sock.close()
+    return hosts[0]
+
+
+def use_fastest_server(formats):
+    """Point the media URLs at the fastest server that YouTube lists for the video.
+
+    YouTube can name an overloaded server first. inputstream.adaptive sends
+    four small requests in sequence before playback starts, so each lost
+    packet there delays the start.
+    """
+    fastest, result = {}, []
+    for fmt in formats or []:
+        if _usable(fmt):
+            hosts = _media_hosts(fmt['url'])
+            if len(hosts) > 1:
+                if hosts not in fastest:
+                    fastest[hosts] = _first_to_connect(hosts)
+                fmt = dict(fmt, url=fmt['url'].replace(hosts[0], fastest[hosts], 1))
+        result.append(fmt)
+    return result
+
+
 MANIFEST_NAME = re.compile(r'dash-[A-Za-z0-9_-]+\.mpd')
 
 
@@ -241,8 +308,6 @@ class ManifestServer(object):
 
     def __init__(self, directory, port=0):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        import selectors
-        import socket
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
